@@ -1,0 +1,8 @@
+{
+  "name": "Remix Edu Office",
+  "description": "Trình quản lý và xem tài liệu văn phòng cá nhân tối giản, tích hợp Google Drive và đọc tài liệu offline.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

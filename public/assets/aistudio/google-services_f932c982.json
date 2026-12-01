@@ -1,0 +1,39 @@
+{
+  "project_info": {
+    "project_number": "875903253637",
+    "project_id": "edu-office",
+    "storage_bucket": "edu-office.firebasestorage.app"
+  },
+  "client": [
+    {
+      "client_info": {
+        "mobilesdk_app_id": "1:875903253637:android:8e6a04a5e77bf35006bdec",
+        "android_client_info": {
+          "package_name": "com.aistudio.applet.swdbyf"
+        }
+      },
+      "oauth_client": [
+        {
+          "client_id": "875903253637-k60ppmj93a576puivlhh8a32voanqhvr.apps.googleusercontent.com",
+          "client_type": 3
+        }
+      ],
+      "api_key": [
+        {
+          "current_key": "AIzaSyA2OoPUfqd8kp05xdlkHjoDjDYAZqNMIRI"
+        }
+      ],
+      "services": {
+        "appinvite_service": {
+          "other_platform_oauth_client": [
+            {
+              "client_id": "875903253637-k60ppmj93a576puivlhh8a32voanqhvr.apps.googleusercontent.com",
+              "client_type": 3
+            }
+          ]
+        }
+      }
+    }
+  ],
+  "configuration_version": "1"
+}

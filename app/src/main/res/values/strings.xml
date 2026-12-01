@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="app_name">Edu Office</string>
+    <string name="action_menu">Mở menu điều hướng</string>
+    <string name="action_toggle_view">Đổi chế độ xem danh sách hoặc lưới</string>
+    <string name="action_browse">Duyệt</string>
+    <string name="action_back">Quay lại</string>
+    <string name="action_more_options">Tùy chọn khác</string>
+    <string name="category_doc">Word</string>
+    <string name="category_sheet">Excel</string>
+    <string name="category_slide">Powerpoint</string>
+    <string name="category_pdf">PDF</string>
+    <string name="section_recent">Mở gần đây</string>
+    <string name="section_samples">Tệp mẫu</string>
+    <string name="drawer_manage_account">Quản lý tài khoản</string>
+    <string name="drawer_create_new">Tạo mới</string>
+    <string name="drawer_open_file">Mở tệp</string>
+    <string name="drawer_settings">Cài đặt</string>
+    <string name="drawer_check_updates">Kiểm tra cập nhật</string>
+    <string name="drawer_help">Gửi phản hồi qua Zalo</string>
+    <string name="drawer_not_signed_in">Chưa đăng nhập Google</string>
+    <string name="drawer_sign_in_prompt">Đăng nhập để đồng bộ Google Drive</string>
+    <string name="drawer_last_sync_never">Đồng bộ lần cuối: Chưa đồng bộ</string>
+    <string name="action_rename">Đổi tên</string>
+    <string name="action_delete">Xóa</string>
+    <string name="action_share">Chia sẻ</string>
+    <string name="action_download_offline">Tải về xem offline</string>
+    <string name="action_open_google_app">Mở bằng ứng dụng Google</string>
+</resources>

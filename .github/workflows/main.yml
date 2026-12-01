@@ -1,0 +1,210 @@
+name: Build and Release Android APK
+
+on:
+  push:
+    branches: [ main, master ]
+    tags: [ 'v*' ]
+  workflow_dispatch:
+    inputs:
+      version_name:
+        description: 'Phien ban phat hanh (vi du: 1.0.5, de trong de tu dong tang)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+env:
+  FORCE_JAVASCRIPT_ACTIONS_TO_NODE24: true
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Tai ma nguon
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 2
+
+      - name: Cai dat Java 21
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Thiet lap Gradle tu dong
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '9.3.1'
+
+      - name: Xac dinh phien ban phat hanh
+        id: version
+        run: |
+          RUN_NUM=${{ github.run_number }}
+          APP_VERSION_CODE=$((1 + RUN_NUM))
+          INPUT_NAME="${{ github.event.inputs.version_name }}"
+          if [ -n "$INPUT_NAME" ]; then
+            APP_VERSION_NAME="${INPUT_NAME#v}"
+          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            APP_VERSION_NAME="${GITHUB_REF_NAME#v}"
+          else
+            APP_VERSION_NAME="1.0.${RUN_NUM}"
+          fi
+          echo "APP_VERSION_CODE=${APP_VERSION_CODE}" >> "$GITHUB_ENV"
+          echo "APP_VERSION_NAME=${APP_VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "version_code=${APP_VERSION_CODE}" >> "$GITHUB_OUTPUT"
+          echo "version_name=${APP_VERSION_NAME}" >> "$GITHUB_OUTPUT"
+          echo "Building Edu Office v${APP_VERSION_NAME} (versionCode=${APP_VERSION_CODE})"
+
+      - name: Khoi phuc hoac tao khoa ky debug.keystore
+        env:
+          DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
+        run: |
+          python3 << 'EOF'
+          import base64, os, pathlib, re, subprocess
+
+          root = pathlib.Path(".")
+          project_dir = root
+          for pat in ("gradlew", "settings.gradle", "settings.gradle.kts"):
+              found = (
+                  sorted(root.glob(pat))
+                  + sorted(root.glob(f"*/{pat}"))
+                  + sorted(root.glob(f"*/*/{pat}"))
+              )
+              if found:
+                  project_dir = found[0].parent
+                  break
+
+          ks_path = project_dir / "debug.keystore"
+          b64_file = project_dir / "debug.keystore.base64"
+          b64_secret = os.environ.get("DEBUG_KEYSTORE_BASE64", "").strip()
+          if b64_file.exists():
+              ks_path.write_bytes(base64.b64decode(b64_file.read_text(encoding="utf-8").strip()))
+              print("Da khoi phuc debug.keystore tu debug.keystore.base64 trong repo (khop OAuth SHA-1 trong google-services.json).")
+          elif b64_secret:
+              ks_path.write_bytes(base64.b64decode(b64_secret))
+              print("Da khoi phuc debug.keystore co dinh tu GitHub Secrets.")
+          elif ks_path.exists():
+              print("Da co san debug.keystore trong repo.")
+          else:
+              print("CANH BAO: Chua co secret DEBUG_KEYSTORE_BASE64. Hay them secret nay de ban cap nhat cai de duoc ban cu.")
+              text = ""
+              for rel in ("app/build.gradle.kts", "app/build.gradle"):
+                  f = project_dir / rel
+                  if f.exists():
+                      text = f.read_text(encoding="utf-8", errors="ignore")
+                      break
+
+              block = ""
+              idx = text.find("debugConfig")
+              if idx != -1:
+                  start = text.find("{", idx)
+                  if start != -1:
+                      depth = 0
+                      for i in range(start, len(text)):
+                          if text[i] == "{":
+                              depth += 1
+                          elif text[i] == "}":
+                              depth -= 1
+                              if depth == 0:
+                                  block = text[start:i + 1]
+                                  break
+
+              def extract_pass(key, default="android"):
+                  m_line = re.search(rf"{key}[^\n]*", block)
+                  if not m_line:
+                      return default
+                  line = m_line.group(0)
+                  m_fb = re.search(r'\?:\s*[\'"]([^\'"]+)[\'"]', line)
+                  if m_fb:
+                      return m_fb.group(1)
+                  m_lit = re.search(rf'{key}\s*[=(]\s*[\'"]([^\'"]+)[\'"]', line)
+                  if m_lit:
+                      return m_lit.group(1)
+                  return default
+
+              store_pass = extract_pass("storePassword", "android")
+              key_pass = extract_pass("keyPassword", "android")
+              key_alias = "androiddebugkey"
+
+              subprocess.run([
+                  "keytool", "-genkeypair", "-v",
+                  "-storetype", "JKS",
+                  "-keystore", str(ks_path),
+                  "-storepass", store_pass,
+                  "-alias", key_alias,
+                  "-keypass", key_pass,
+                  "-keyalg", "RSA",
+                  "-keysize", "2048",
+                  "-validity", "10000",
+                  "-dname", "CN=Android Debug,O=Android,C=US",
+              ], check=True)
+
+          subprocess.run([
+              "keytool", "-list", "-v",
+              "-keystore", str(ks_path),
+              "-alias", "androiddebugkey",
+              "-storepass", "android",
+              "-keypass", "android",
+          ], check=False)
+          EOF
+
+      - name: Bien dich file APK
+        env:
+          JAVA_TOOL_OPTIONS: -Djava.awt.headless=true
+          ORG_GRADLE_OPTS: -Dorg.gradle.daemon=false -Djava.awt.headless=true
+        run: |
+          if [ -f "gradlew" ] || [ -f "settings.gradle" ] || [ -f "settings.gradle.kts" ]; then
+            PROJECT_DIR="."
+          else
+            ROOT_FILE=$(find . -maxdepth 3 \( -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
+            if [ -z "$ROOT_FILE" ]; then
+              echo "LOI: Khong tim thay tep du an Android."
+              exit 1
+            fi
+            PROJECT_DIR=$(dirname "$ROOT_FILE")
+          fi
+
+          cd "$PROJECT_DIR"
+
+          GRADLE_CI_FLAGS="--no-daemon --no-configuration-cache --no-build-cache --max-workers=1 -Dorg.gradle.parallel=false -Pksp.incremental=false --stacktrace --console=plain"
+          GRADLE_CI_JVM="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8 -Djava.awt.headless=true"
+
+          if [ -f "./gradlew" ]; then
+            sed -i 's/\r$//' gradlew
+            chmod +x gradlew
+            ./gradlew assembleDebug $GRADLE_CI_FLAGS -Dorg.gradle.jvmargs="$GRADLE_CI_JVM"
+          else
+            gradle assembleDebug $GRADLE_CI_FLAGS -Dorg.gradle.jvmargs="$GRADLE_CI_JVM"
+          fi
+
+          APK_SRC=$(find . -path "*/build/outputs/apk/debug/*.apk" -type f | sort | head -n 1)
+          if [ -z "$APK_SRC" ]; then
+            echo "LOI: Khong tim thay file APK sau khi build."
+            exit 1
+          fi
+          mkdir -p release_output
+          cp "$APK_SRC" "release_output/Edu-Office-v${APP_VERSION_NAME}.apk"
+
+      - name: Dong goi file APK (Artifact du phong)
+        uses: actions/upload-artifact@v4
+        with:
+          name: Edu-Office-v${{ steps.version.outputs.version_name }}
+          path: "**/release_output/*.apk"
+          if-no-files-found: error
+
+      - name: Phat hanh len GitHub Releases
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v${{ steps.version.outputs.version_name }}
+          name: Edu Office v${{ steps.version.outputs.version_name }}
+          make_latest: true
+          generate_release_notes: true
+          body: |
+            Phien ban: v${{ steps.version.outputs.version_name }}
+            versionCode: ${{ steps.version.outputs.version_code }}
+
+            Tai truc tiep tep `.apk` ben duoi hoac cap nhat ngay trong ung dung Edu Office (Cai dat -> Kiem tra cap nhat).
+          files: |
+            **/release_output/*.apk
