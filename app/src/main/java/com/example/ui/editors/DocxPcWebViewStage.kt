@@ -65,14 +65,14 @@ import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 
 private class DocxJsBridge(
-  private val onZoomChangedCb: (percent: Int, mode: String) -> Unit,
+  private val onZoomChangedCb: (percent: Int) -> Unit,
   private val onSearchStatusCb: (current: Int, total: Int) -> Unit,
 ) {
   private val mainHandler = Handler(Looper.getMainLooper())
 
   @JavascriptInterface
-  fun onZoomChanged(percent: Int, mode: String) {
-    mainHandler.post { onZoomChangedCb(percent, mode) }
+  fun onZoomChanged(percent: Int) {
+    mainHandler.post { onZoomChangedCb(percent) }
   }
 
   @JavascriptInterface
@@ -82,7 +82,8 @@ private class DocxJsBridge(
 }
 
 /**
- * 100% offline Android WebView stage for PC-Layout & Mobile-Reflow Word (.docx) rendering.
+ * 100% offline Android WebView stage for Mobile-Reflow Word (.docx) rendering with
+ * smooth horizontal left/right table swiping.
  * - Serves HTML & extracted local media files through shouldInterceptRequest (zero Binder IPC blowup,
  *   zero Base64 bloat, strict 403 block on external URLs/CDNs).
  * - Uses WebViewSafety software compositing & crash recovery to prevent Chromium renderer crashes.
@@ -92,7 +93,6 @@ private class DocxJsBridge(
 fun DocxPcWebViewStage(
   doc: DocxPcDocument,
   isDarkTheme: Boolean,
-  viewMode: String, // "print" | "reflow"
   zoomInSignal: Int,
   zoomOutSignal: Int,
   resetZoomSignal: Int,
@@ -101,13 +101,12 @@ fun DocxPcWebViewStage(
   searchPrevSignal: Int,
   jumpHeadingSignal: Pair<Int, String>,
   modifier: Modifier = Modifier,
-  onZoomChanged: (percent: Int, mode: String) -> Unit,
+  onZoomChanged: (percent: Int) -> Unit,
   onSearchStatus: (current: Int, total: Int) -> Unit,
 ) {
   val context = LocalContext.current
   val latestZoomChanged by rememberUpdatedState(onZoomChanged)
   val latestSearchStatus by rememberUpdatedState(onSearchStatus)
-  val latestViewMode by rememberUpdatedState(viewMode)
   val latestSearchQuery by rememberUpdatedState(searchQuery)
 
   val htmlContent = remember(doc, isDarkTheme) {
@@ -142,12 +141,6 @@ fun DocxPcWebViewStage(
     return
   }
 
-  LaunchedEffect(viewMode) {
-    val quoted = JSONObject.quote(viewMode)
-    runCatching {
-      webViewRef?.evaluateJavascript("window.setViewMode && window.setViewMode($quoted);", null)
-    }
-  }
 
   LaunchedEffect(zoomInSignal) {
     if (zoomInSignal > 0) {
@@ -209,12 +202,8 @@ fun DocxPcWebViewStage(
     }
   }
 
-  val stageBgColor = remember(isDarkTheme, viewMode) {
-    if (viewMode == "reflow") {
-      if (isDarkTheme) AndroidColor.parseColor("#0F172A") else AndroidColor.WHITE
-    } else {
-      if (isDarkTheme) AndroidColor.parseColor("#1E293B") else AndroidColor.parseColor("#E2E8F0")
-    }
+  val stageBgColor = remember(isDarkTheme) {
+    if (isDarkTheme) AndroidColor.parseColor("#0F172A") else AndroidColor.WHITE
   }
 
   key(webViewInstanceKey) {
@@ -250,7 +239,7 @@ fun DocxPcWebViewStage(
 
           addJavascriptInterface(
             DocxJsBridge(
-              onZoomChangedCb = { pct, mode -> latestZoomChanged(pct, mode) },
+              onZoomChangedCb = { pct -> latestZoomChanged(pct) },
               onSearchStatusCb = { cur, tot -> latestSearchStatus(cur, tot) },
             ),
             "AndroidBridge",
@@ -289,10 +278,6 @@ fun DocxPcWebViewStage(
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
-              val modeQuoted = JSONObject.quote(latestViewMode)
-              runCatching {
-                view?.evaluateJavascript("window.setViewMode && window.setViewMode($modeQuoted);", null)
-              }
               if (latestSearchQuery.isNotBlank()) {
                 val qQuoted = JSONObject.quote(latestSearchQuery)
                 runCatching {

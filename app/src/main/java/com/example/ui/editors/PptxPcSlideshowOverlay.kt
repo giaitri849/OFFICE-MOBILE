@@ -18,6 +18,7 @@ import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -27,6 +28,9 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -39,6 +43,9 @@ import androidx.compose.material.icons.automirrored.rounded.Undo
 import androidx.compose.material.icons.rounded.Brush
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.GridView
+import androidx.compose.material.icons.rounded.Pause
+import androidx.compose.material.icons.rounded.PlayArrow
 import androidx.compose.material.icons.rounded.RadioButtonChecked
 import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material3.Button
@@ -103,9 +110,10 @@ private tailrec fun Context.findActivity(): Activity? = when (this) {
 /**
  * Fullscreen Landscape Slideshow Mode matching Microsoft PowerPoint PC presentation experience:
  * - Forces landscape orientation and hides Android status & navigation bars cleanly
- * - Black outer letterbox background around exact-ratio WebView slide
- * - Tap left/right or swipe to advance with smooth CSS transitions
- * - Center tap toggles translucent floating HUD (page counter, Laser pointer, temporary Pen ink, Speaker Notes, Exit)
+ * - Double-buffered 60fps offline HTML5/Web-Animations-API stage executing OOXML transitions,
+ *   entrance/emphasis/exit animations, triggers, motion paths, hyperlinks, and audio/video
+ * - Auto-hiding translucent HUD (Slide X / N • Hiệu ứng Y / M, Slide Grid quick jump,
+ *   Auto-Advance Play/Pause, Laser Pointer, Temporary Pen Ink, Speaker Notes, Exit)
  */
 @Composable
 fun PptxPcSlideshowOverlay(
@@ -134,10 +142,30 @@ fun PptxPcSlideshowOverlay(
   }
 
   val totalSlides = deck.slides.size.coerceAtLeast(1)
-  var currentIndex by remember { mutableIntStateOf(startIndex.coerceIn(0, totalSlides - 1)) }
-  var transitionDir by remember { mutableIntStateOf(0) }
+  val initialSafeIndex = remember(deck) { startIndex.coerceIn(0, totalSlides - 1) }
+
+  var playbackState by remember(deck) {
+    val initSlide = deck.slides.getOrNull(initialSafeIndex)
+    mutableStateOf(
+      SlideshowPlaybackState(
+        slideIndex = initialSafeIndex,
+        animStep = 0,
+        animTotal = initSlide?.timeline?.mainSteps?.size ?: 0,
+        hasAdvTm = (initSlide?.transition?.advTmMs ?: 0) > 0,
+        isAutoPlaying = true,
+      )
+    )
+  }
+
+  // Imperative signals into the persistent Slideshow WebView engine
+  var nextSignal by remember { mutableIntStateOf(0) }
+  var prevSignal by remember { mutableIntStateOf(0) }
+  var jumpSlideSignal by remember { mutableStateOf(0 to initialSafeIndex) }
+  var toggleAutoPlaySignal by remember { mutableIntStateOf(0) }
+
   var isEndScreen by remember { mutableStateOf(false) }
   var showHud by remember { mutableStateOf(true) }
+  var showSlideGrid by remember { mutableStateOf(false) }
   var toolMode by remember { mutableStateOf(PcSlideshowToolMode.NONE) }
   var penColor by remember { mutableStateOf(Color(0xFFEF4444)) }
   var showNotesOverlay by remember { mutableStateOf(false) }
@@ -146,13 +174,15 @@ fun PptxPcSlideshowOverlay(
   val strokesBySlide = remember { mutableStateMapOf<Int, MutableList<SlideshowInkStroke>>() }
   val activeStrokePoints = remember { mutableStateListOf<Offset>() }
 
-  // Laser pointer position + trail
+  // Laser pointer position + soft glowing tail
   var laserPoint by remember { mutableStateOf<Offset?>(null) }
   val laserTrail = remember { mutableStateListOf<Offset>() }
 
-  // Auto-hide HUD after 4s of inactivity when not drawing
-  LaunchedEffect(showHud, currentIndex, toolMode) {
-    if (showHud && toolMode == PcSlideshowToolMode.NONE && !showNotesOverlay && !isEndScreen) {
+  val currentIndex = playbackState.slideIndex.coerceIn(0, totalSlides - 1)
+
+  // Auto-hide HUD after 4s of inactivity when not drawing or picking a slide
+  LaunchedEffect(showHud, currentIndex, playbackState.animStep, toolMode, showSlideGrid, showNotesOverlay) {
+    if (showHud && toolMode == PcSlideshowToolMode.NONE && !showNotesOverlay && !showSlideGrid && !isEndScreen) {
       delay(4000)
       showHud = false
     }
@@ -160,41 +190,15 @@ fun PptxPcSlideshowOverlay(
 
   BackHandler {
     when {
+      showSlideGrid -> showSlideGrid = false
       showNotesOverlay -> showNotesOverlay = false
       toolMode != PcSlideshowToolMode.NONE -> {
         toolMode = PcSlideshowToolMode.NONE
         laserPoint = null
         laserTrail.clear()
       }
+      isEndScreen -> isEndScreen = false
       else -> onExit()
-    }
-  }
-
-  fun goNext() {
-    if (isEndScreen) {
-      onExit()
-      return
-    }
-    if (currentIndex < deck.slides.lastIndex) {
-      transitionDir = 1
-      currentIndex += 1
-      onSlideChanged(currentIndex)
-    } else {
-      isEndScreen = true
-      showHud = true
-    }
-  }
-
-  fun goPrev() {
-    if (isEndScreen) {
-      isEndScreen = false
-      transitionDir = -1
-      return
-    }
-    if (currentIndex > 0) {
-      transitionDir = -1
-      currentIndex -= 1
-      onSlideChanged(currentIndex)
     }
   }
 
@@ -207,70 +211,30 @@ fun PptxPcSlideshowOverlay(
       .background(Color.Black)
       .testTag("pptx_slideshow_root"),
   ) {
-    if (isEndScreen) {
-      Box(
-        modifier = Modifier
-          .fillMaxSize()
-          .clickable { onExit() },
-        contentAlignment = Alignment.Center,
-      ) {
-        Column(
-          horizontalAlignment = Alignment.CenterHorizontally,
-          verticalArrangement = Arrangement.spacedBy(14.dp),
-        ) {
-          Text(
-            text = "Kết thúc trình chiếu",
-            style = MaterialTheme.typography.headlineSmall,
-            fontWeight = FontWeight.Bold,
-            color = Color.White,
-          )
-          Text(
-            text = "Đã trình chiếu hoàn tất ${deck.slides.size} trang. Chạm để thoát.",
-            style = MaterialTheme.typography.bodyMedium,
-            color = Color(0xFFCBD5E1),
-          )
-          Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-            OutlinedButton(
-              onClick = {
-                isEndScreen = false
-                transitionDir = -1
-                currentIndex = 0
-                onSlideChanged(0)
-              },
-              border = BorderStroke(1.dp, Color.White.copy(alpha = 0.5f)),
-            ) {
-              Icon(Icons.Rounded.Replay, contentDescription = null, tint = Color.White)
-              Spacer(modifier = Modifier.width(6.dp))
-              Text("Xem lại từ đầu", color = Color.White)
-            }
-            Button(
-              onClick = onExit,
-              colors = ButtonDefaults.buttonColors(containerColor = SlideOrange),
-            ) {
-              Icon(Icons.Rounded.Close, contentDescription = null)
-              Spacer(modifier = Modifier.width(6.dp))
-              Text("Thoát trình chiếu")
-            }
-          }
-        }
-      }
-    } else {
-      // 1. Offline PC-layout WebView slide stage
-      PptxWebViewStage(
-        deck = deck,
-        slideIndex = currentIndex,
-        isSlideshow = true,
-        stageBackgroundHex = "#000000",
-        transitionDirection = transitionDir,
-        modifier = Modifier.fillMaxSize(),
-        onSwipeNext = { goNext() },
-        onSwipePrev = { goPrev() },
-        onTapLeft = { goPrev() },
-        onTapRight = { goNext() },
-        onTapCenter = { showHud = !showHud },
-      )
+    // 1. Persistent 60fps Offline Double-Buffered Slideshow WebView Stage
+    PptxSlideshowWebViewStage(
+      deck = deck,
+      initialSlideIndex = initialSafeIndex,
+      nextSignal = nextSignal,
+      prevSignal = prevSignal,
+      jumpSlideSignal = jumpSlideSignal,
+      toggleAutoPlaySignal = toggleAutoPlaySignal,
+      modifier = Modifier.fillMaxSize(),
+      onStateChanged = { st ->
+        playbackState = st
+        onSlideChanged(st.slideIndex.coerceIn(0, totalSlides - 1))
+      },
+      onToggleHud = { showHud = !showHud },
+      onEndOfShow = {
+        isEndScreen = true
+        showHud = true
+      },
+      onExitRequested = onExit,
+    )
 
-      // 2. Temporary Pen Ink + Laser Pointer Canvas overlay
+    // 2. Temporary Pen Ink + Glowing Red Laser Pointer Canvas Overlay
+    // When toolMode == NONE, NO pointerInput modifier is attached so Trigger/Hyperlink/Media taps reach WebView!
+    if (!isEndScreen) {
       val capturePointer = toolMode != PcSlideshowToolMode.NONE
       Canvas(
         modifier = Modifier
@@ -296,7 +260,7 @@ fun PptxPcSlideshowOverlay(
                       if (toolMode == PcSlideshowToolMode.LASER) {
                         laserPoint = pt
                         laserTrail.add(pt)
-                        if (laserTrail.size > 16) laserTrail.removeAt(0)
+                        if (laserTrail.size > 18) laserTrail.removeAt(0)
                       } else if (toolMode == PcSlideshowToolMode.PEN) {
                         activeStrokePoints.add(pt)
                       }
@@ -332,7 +296,6 @@ fun PptxPcSlideshowOverlay(
             }
           )
       ) {
-        // Draw committed temporary ink strokes for this slide
         for (stroke in currentStrokes) {
           if (stroke.points.size >= 2) {
             val path = Path().apply {
@@ -348,7 +311,6 @@ fun PptxPcSlideshowOverlay(
             )
           }
         }
-        // Draw active ink stroke
         if (activeStrokePoints.size >= 2) {
           val path = Path().apply {
             moveTo(activeStrokePoints.first().x, activeStrokePoints.first().y)
@@ -362,15 +324,14 @@ fun PptxPcSlideshowOverlay(
             style = Stroke(width = 7f, cap = StrokeCap.Round, join = StrokeJoin.Round),
           )
         }
-        // Draw glowing red laser pointer & fading trail
         if (laserTrail.size >= 2) {
           for (i in 1 until laserTrail.size) {
-            val alpha = (i.toFloat() / laserTrail.size.toFloat()) * 0.65f
+            val ratio = i.toFloat() / laserTrail.size.toFloat()
             drawLine(
-              color = Color(0xFFFF2D2D).copy(alpha = alpha),
+              color = Color(0xFFFF2D2D).copy(alpha = ratio * 0.65f),
               start = laserTrail[i - 1],
               end = laserTrail[i],
-              strokeWidth = 6f * (i.toFloat() / laserTrail.size.toFloat()),
+              strokeWidth = 7f * ratio,
               cap = StrokeCap.Round,
             )
           }
@@ -383,14 +344,68 @@ fun PptxPcSlideshowOverlay(
       }
     }
 
-    // 3. Optional Speaker Notes floating card inside slideshow
+    // 3. End-of-show black overlay screen
     AnimatedVisibility(
-      visible = showNotesOverlay && !currentSlide?.speakerNotes.isNullOrBlank(),
+      visible = isEndScreen,
+      enter = fadeIn(),
+      exit = fadeOut(),
+      modifier = Modifier.fillMaxSize(),
+    ) {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(Color.Black.copy(alpha = 0.94f))
+          .clickable { onExit() },
+        contentAlignment = Alignment.Center,
+      ) {
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(14.dp),
+        ) {
+          Text(
+            text = "Kết thúc trình chiếu",
+            style = MaterialTheme.typography.headlineSmall,
+            fontWeight = FontWeight.Bold,
+            color = Color.White,
+          )
+          Text(
+            text = "Đã trình chiếu hoàn tất $totalSlides trang. Chạm để thoát.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = Color(0xFFCBD5E1),
+          )
+          Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+            OutlinedButton(
+              onClick = {
+                isEndScreen = false
+                jumpSlideSignal = (jumpSlideSignal.first + 1) to 0
+              },
+              border = BorderStroke(1.dp, Color.White.copy(alpha = 0.5f)),
+            ) {
+              Icon(Icons.Rounded.Replay, contentDescription = null, tint = Color.White)
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Xem lại từ đầu", color = Color.White)
+            }
+            Button(
+              onClick = onExit,
+              colors = ButtonDefaults.buttonColors(containerColor = SlideOrange),
+            ) {
+              Icon(Icons.Rounded.Close, contentDescription = null)
+              Spacer(modifier = Modifier.width(6.dp))
+              Text("Thoát trình chiếu")
+            }
+          }
+        }
+      }
+    }
+
+    // 4. Optional Speaker Notes floating card inside slideshow
+    AnimatedVisibility(
+      visible = showNotesOverlay && !currentSlide?.speakerNotes.isNullOrBlank() && !isEndScreen,
       enter = fadeIn(),
       exit = fadeOut(),
       modifier = Modifier
         .align(Alignment.TopEnd)
-        .padding(top = 64.dp, end = 20.dp),
+        .padding(top = 60.dp, end = 20.dp),
     ) {
       Surface(
         shape = RoundedCornerShape(14.dp),
@@ -430,9 +445,70 @@ fun PptxPcSlideshowOverlay(
       }
     }
 
-    // 4. Translucent Floating HUD Bar (shown/hidden on center tap)
+    // 5. Slide Grid Quick-Jump Modal Overlay
     AnimatedVisibility(
-      visible = showHud && !isEndScreen,
+      visible = showSlideGrid && !isEndScreen,
+      enter = fadeIn(),
+      exit = fadeOut(),
+      modifier = Modifier.fillMaxSize(),
+    ) {
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .background(Color(0xEE090D16))
+          .padding(horizontal = 24.dp, vertical = 16.dp),
+      ) {
+        Column(modifier = Modifier.fillMaxSize()) {
+          Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Text(
+              text = "Chọn nhanh trang chiếu ($totalSlides trang)",
+              style = MaterialTheme.typography.titleMedium,
+              fontWeight = FontWeight.Bold,
+              color = Color.White,
+            )
+            IconButton(
+              onClick = { showSlideGrid = false },
+              modifier = Modifier.minimumInteractiveComponentSize().testTag("slideshow_grid_close_btn"),
+            ) {
+              Icon(Icons.Rounded.Close, contentDescription = "Đóng lưới trang", tint = Color.White)
+            }
+          }
+          Spacer(modifier = Modifier.height(8.dp))
+          LazyVerticalGrid(
+            columns = GridCells.Adaptive(minSize = 160.dp),
+            contentPadding = PaddingValues(vertical = 8.dp),
+            horizontalArrangement = Arrangement.spacedBy(12.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp),
+            modifier = Modifier
+              .weight(1f)
+              .fillMaxWidth()
+              .testTag("slideshow_slide_grid"),
+          ) {
+            itemsIndexed(deck.slides, key = { idx, s -> "grid_${idx}_${s.slideNumber}" }) { idx, slide ->
+              PptxSlideThumbnailCard(
+                deck = deck,
+                slide = slide,
+                index = idx,
+                isSelected = idx == currentIndex,
+                onClick = {
+                  showSlideGrid = false
+                  jumpSlideSignal = (jumpSlideSignal.first + 1) to idx
+                },
+                modifier = Modifier.fillMaxWidth(),
+              )
+            }
+          }
+        }
+      }
+    }
+
+    // 6. Auto-Hiding Translucent Floating HUD Bar (toggled via top-edge tap)
+    AnimatedVisibility(
+      visible = showHud && !isEndScreen && !showSlideGrid,
       enter = fadeIn(),
       exit = fadeOut(),
       modifier = Modifier
@@ -496,7 +572,7 @@ fun PptxPcSlideshowOverlay(
           }
         }
 
-        // Main HUD bar
+        // Main Floating HUD Bar
         Surface(
           shape = RoundedCornerShape(28.dp),
           color = Color(0xDD0F172A),
@@ -508,24 +584,34 @@ fun PptxPcSlideshowOverlay(
             horizontalArrangement = Arrangement.spacedBy(4.dp),
           ) {
             IconButton(
-              onClick = { goPrev() },
-              enabled = currentIndex > 0,
+              onClick = { prevSignal += 1 },
+              enabled = currentIndex > 0 || playbackState.animStep > 0,
               modifier = Modifier.minimumInteractiveComponentSize().testTag("slideshow_prev_btn"),
             ) {
               Icon(
                 Icons.AutoMirrored.Rounded.KeyboardArrowLeft,
-                contentDescription = "Trang trước",
-                tint = if (currentIndex > 0) Color.White else Color.White.copy(alpha = 0.35f),
+                contentDescription = "Bước trước / Trang trước",
+                tint = if (currentIndex > 0 || playbackState.animStep > 0) Color.White else Color.White.copy(alpha = 0.35f),
               )
             }
 
+            // Slide X / N • Hiệu ứng Y / M pill (tap opens Slide Grid)
             Surface(
               shape = RoundedCornerShape(12.dp),
               color = Color.White.copy(alpha = 0.12f),
+              modifier = Modifier
+                .clip(RoundedCornerShape(12.dp))
+                .clickable { showSlideGrid = true }
+                .testTag("slideshow_counter_pill"),
             ) {
+              val statusLabel = if (playbackState.animTotal > 0) {
+                "Slide ${currentIndex + 1} / $totalSlides • Hiệu ứng ${playbackState.animStep} / ${playbackState.animTotal}"
+              } else {
+                "Slide ${currentIndex + 1} / $totalSlides"
+              }
               Text(
-                text = "${currentIndex + 1} / $totalSlides",
-                style = MaterialTheme.typography.labelLarge,
+                text = statusLabel,
+                style = MaterialTheme.typography.labelMedium,
                 fontWeight = FontWeight.Bold,
                 color = Color.White,
                 modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp),
@@ -533,17 +619,46 @@ fun PptxPcSlideshowOverlay(
             }
 
             IconButton(
-              onClick = { goNext() },
+              onClick = { nextSignal += 1 },
               modifier = Modifier.minimumInteractiveComponentSize().testTag("slideshow_next_btn"),
             ) {
               Icon(
                 Icons.AutoMirrored.Rounded.KeyboardArrowRight,
-                contentDescription = "Trang sau",
+                contentDescription = "Hiệu ứng tiếp / Trang sau",
                 tint = Color.White,
               )
             }
 
-            Spacer(modifier = Modifier.width(4.dp))
+            // Slide Grid Quick Jump button
+            IconButton(
+              onClick = { showSlideGrid = true },
+              modifier = Modifier.minimumInteractiveComponentSize().testTag("slideshow_grid_btn"),
+            ) {
+              Icon(
+                Icons.Rounded.GridView,
+                contentDescription = "Danh sách trang chiếu",
+                tint = Color.White,
+              )
+            }
+
+            // Auto-Advance Play/Pause toggle (when slide has advTm)
+            if (playbackState.hasAdvTm) {
+              Surface(
+                shape = CircleShape,
+                color = if (playbackState.isAutoPlaying) Color(0xFF16A34A) else Color.White.copy(alpha = 0.14f),
+              ) {
+                IconButton(
+                  onClick = { toggleAutoPlaySignal += 1 },
+                  modifier = Modifier.minimumInteractiveComponentSize().testTag("slideshow_autoplay_btn"),
+                ) {
+                  Icon(
+                    imageVector = if (playbackState.isAutoPlaying) Icons.Rounded.Pause else Icons.Rounded.PlayArrow,
+                    contentDescription = if (playbackState.isAutoPlaying) "Tạm dừng tự động chuyển trang" else "Tiếp tục tự động chuyển trang",
+                    tint = Color.White,
+                  )
+                }
+              }
+            }
 
             // Laser Pointer Toggle
             Surface(
@@ -585,7 +700,7 @@ fun PptxPcSlideshowOverlay(
               }
             }
 
-            // Speaker Notes toggle (only highlighted if slide has notes)
+            // Speaker Notes toggle (only shown if slide has notes)
             if (!currentSlide?.speakerNotes.isNullOrBlank()) {
               Surface(
                 shape = CircleShape,

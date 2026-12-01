@@ -23,8 +23,11 @@ import kotlin.math.roundToInt
 object PptxLayoutParser {
   private const val MAX_XML_ENTRY_BYTES = 4 * 1024 * 1024
   private const val MAX_MEDIA_BYTES = 18 * 1024 * 1024
+  private const val MAX_AV_MEDIA_BYTES = 32 * 1024 * 1024
   private const val MAX_IMAGE_DIMENSION = 1920
   private const val CACHE_DIR_PREFIX = "pptx_render_"
+  private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "svg")
+  private val AV_EXTS = setOf("mp3", "wav", "m4a", "mp4", "ogg", "webm", "aac")
 
   private data class Xfrm(
     val x: Long = 0L,
@@ -125,13 +128,18 @@ object PptxLayoutParser {
               }
               entryName.startsWith("ppt/media/", ignoreCase = true) -> {
                 val ext = entryName.substringAfterLast('.', "").lowercase()
-                if (ext in setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "svg")) {
+                if (ext in IMAGE_EXTS) {
                   val rawBytes = readBounded(zip, MAX_MEDIA_BYTES)
                   if (rawBytes.isNotEmpty()) {
                     val savedName = saveMediaOptimized(rawBytes, ext, sessionCacheDir, mediaPathToLocalFile.size)
                     if (savedName != null) {
                       mediaPathToLocalFile[entryName.lowercase()] = savedName
                     }
+                  }
+                } else if (ext in AV_EXTS) {
+                  val savedName = saveStreamMediaToFile(zip, ext, sessionCacheDir, mediaPathToLocalFile.size, MAX_AV_MEDIA_BYTES)
+                  if (savedName != null) {
+                    mediaPathToLocalFile[entryName.lowercase()] = savedName
                   }
                 }
               }
@@ -254,6 +262,12 @@ object PptxLayoutParser {
       return Triple(lData, mData, mTheme)
     }
 
+    // Build slide path -> 0-based index lookup for <a:hlinkClick ppaction="hlinksldjump">
+    val slidePathToIndex = LinkedHashMap<String, Int>()
+    orderedSlidePaths.forEachIndexed { i, p ->
+      slidePathToIndex[p.lowercase()] = i
+    }
+
     // 4. Parse every slide independently inside try-catch
     val slides = orderedSlidePaths.mapIndexedNotNull { idx, slidePath ->
       runCatching {
@@ -284,6 +298,7 @@ object PptxLayoutParser {
           rels = slideRels,
           theme = slideTheme,
           mediaMap = mediaPathToLocalFile,
+          slidePathToIndex = slidePathToIndex,
           placeholders = mergedPlaceholders,
           masterData = masterData,
           layoutData = layoutData,
@@ -301,6 +316,34 @@ object PptxLayoutParser {
       cacheDirPath = sessionCacheDir.absolutePath,
       isLegacyPpt = false,
     )
+  }
+
+  private fun saveStreamMediaToFile(
+    zip: ZipInputStream,
+    ext: String,
+    cacheDir: File,
+    index: Int,
+    maxBytes: Int,
+  ): String? {
+    return runCatching {
+      val outName = "av_${index}.$ext"
+      val outFile = File(cacheDir, outName)
+      val buf = ByteArray(16384)
+      var total = 0
+      FileOutputStream(outFile).use { fos ->
+        while (total < maxBytes) {
+          val n = zip.read(buf)
+          if (n <= 0) break
+          val take = minOf(n, maxBytes - total)
+          fos.write(buf, 0, take)
+          total += take
+        }
+      }
+      if (total > 0) outName else {
+        outFile.delete()
+        null
+      }
+    }.getOrNull()
   }
 
   private fun saveMediaOptimized(
@@ -481,6 +524,7 @@ object PptxLayoutParser {
                 rels = rels,
                 theme = theme,
                 mediaMap = mediaMap,
+                slidePathToIndex = emptyMap(),
                 placeholders = parentPlaceholders,
                 masterData = null,
                 slideNumber = 0,
@@ -583,14 +627,15 @@ object PptxLayoutParser {
     rels: Map<String, String>,
     theme: PptxThemePalette,
     mediaMap: Map<String, String>,
+    slidePathToIndex: Map<String, Int>,
     placeholders: Map<String, PlaceholderDefaults>,
     masterData: MasterOrLayoutData,
     layoutData: MasterOrLayoutData,
   ): PptxSlidePage {
     var slideBg: PptxBackground? = null
     var showMasterSp = true
-    var transitionType = "fade"
-    var transitionDurationMs = 380
+    var transitionSpec: PptxTransitionSpec? = null
+    var timeline = PptxSlideTimeline()
     val slideElements = mutableListOf<PptxElement>()
 
     runCatching {
@@ -611,6 +656,7 @@ object PptxLayoutParser {
                 rels = rels,
                 theme = theme,
                 mediaMap = mediaMap,
+                slidePathToIndex = slidePathToIndex,
                 placeholders = placeholders,
                 masterData = masterData,
                 slideNumber = slideNumber,
@@ -620,14 +666,21 @@ object PptxLayoutParser {
               )
             }
             "transition" -> {
-              val spd = attrValue(parser, "spd")
-              val durAttr = attrInt(parser, "dur")
-              transitionDurationMs = durAttr ?: when (spd) {
-                "fast" -> 260
-                "slow" -> 700
-                else -> 420
+              runCatching {
+                transitionSpec = PptxTimingParser.parseTransition(parser, rels, mediaMap)
               }
-              transitionType = parseTransitionChild(parser)
+            }
+            "AlternateContent" -> {
+              runCatching {
+                PptxTimingParser.parseAlternateTransition(parser, rels, mediaMap)?.let { parsed ->
+                  transitionSpec = parsed
+                }
+              }
+            }
+            "timing" -> {
+              runCatching {
+                timeline = PptxTimingParser.parseTiming(parser, rels, mediaMap, theme)
+              }
             }
           }
         }
@@ -648,35 +701,25 @@ object PptxLayoutParser {
     }
     combinedElements.addAll(slideElements)
 
+    val resolvedSpec = transitionSpec ?: PptxTransitionSpec(type = "none", durationMs = 400)
+    val legacyType = when (resolvedSpec.type) {
+      "none" -> if (transitionSpec == null) "fade" else "none"
+      "cut" -> "none"
+      "pull", "cover" -> "push"
+      "strips", "comb" -> "wipe"
+      "circle", "diamond" -> "zoom"
+      else -> resolvedSpec.type
+    }
+
     return PptxSlidePage(
       slideNumber = slideNumber,
       background = finalBg,
       elements = combinedElements,
-      transitionType = transitionType,
-      transitionDurationMs = transitionDurationMs,
+      transitionType = legacyType,
+      transitionDurationMs = resolvedSpec.durationMs,
+      transition = resolvedSpec,
+      timeline = timeline,
     )
-  }
-
-  private fun parseTransitionChild(parser: XmlPullParser): String {
-    val startDepth = parser.depth
-    var result = "fade"
-    var event = parser.next()
-    while (event != XmlPullParser.END_DOCUMENT) {
-      if (event == XmlPullParser.START_TAG && parser.depth == startDepth + 1) {
-        result = when (localName(parser.name)) {
-          "fade", "dissolve" -> "fade"
-          "push", "pull", "cover", "uncover" -> "push"
-          "wipe", "strips", "comb" -> "wipe"
-          "zoom", "circle", "diamond" -> "zoom"
-          "cut" -> "none"
-          else -> "fade"
-        }
-      } else if (event == XmlPullParser.END_TAG && parser.depth == startDepth) {
-        break
-      }
-      event = parser.next()
-    }
-    return result
   }
 
   private fun parseSpTree(
@@ -684,6 +727,7 @@ object PptxLayoutParser {
     rels: Map<String, String>,
     theme: PptxThemePalette,
     mediaMap: Map<String, String>,
+    slidePathToIndex: Map<String, Int>,
     placeholders: Map<String, PlaceholderDefaults>,
     masterData: MasterOrLayoutData?,
     slideNumber: Int,
@@ -703,6 +747,7 @@ object PptxLayoutParser {
               rels = rels,
               theme = theme,
               mediaMap = mediaMap,
+              slidePathToIndex = slidePathToIndex,
               placeholders = placeholders,
               masterData = masterData,
               slideNumber = slideNumber,
@@ -718,6 +763,7 @@ object PptxLayoutParser {
               rels = rels,
               theme = theme,
               mediaMap = mediaMap,
+              slidePathToIndex = slidePathToIndex,
               placeholders = placeholders,
               masterData = masterData,
               slideNumber = slideNumber,
@@ -728,11 +774,11 @@ object PptxLayoutParser {
           }.onFailure { skipToDepth(parser, startDepth + 1) }
 
           "pic" -> runCatching {
-            parsePicElement(parser, rels, theme, mediaMap)?.let { outElements.add(it) }
+            parsePicElement(parser, rels, theme, mediaMap, slidePathToIndex)?.let { outElements.add(it) }
           }.onFailure { skipToDepth(parser, startDepth + 1) }
 
           "graphicFrame" -> runCatching {
-            parseGraphicFrame(parser, theme)?.let { outElements.add(it) }
+            parseGraphicFrame(parser, rels, theme, slidePathToIndex)?.let { outElements.add(it) }
           }.onFailure { skipToDepth(parser, startDepth + 1) }
 
           "grpSp" -> runCatching {
@@ -741,6 +787,7 @@ object PptxLayoutParser {
               rels = rels,
               theme = theme,
               mediaMap = mediaMap,
+              slidePathToIndex = slidePathToIndex,
               placeholders = placeholders,
               masterData = masterData,
               slideNumber = slideNumber,
@@ -749,12 +796,12 @@ object PptxLayoutParser {
           }.onFailure { skipToDepth(parser, startDepth + 1) }
 
           "AlternateContent" -> {
-            // Safely dive into Choice/Fallback inside mc:AlternateContent
             parseAlternateContent(
               parser = parser,
               rels = rels,
               theme = theme,
               mediaMap = mediaMap,
+              slidePathToIndex = slidePathToIndex,
               placeholders = placeholders,
               masterData = masterData,
               slideNumber = slideNumber,
@@ -776,6 +823,7 @@ object PptxLayoutParser {
     rels: Map<String, String>,
     theme: PptxThemePalette,
     mediaMap: Map<String, String>,
+    slidePathToIndex: Map<String, Int>,
     placeholders: Map<String, PlaceholderDefaults>,
     masterData: MasterOrLayoutData?,
     slideNumber: Int,
@@ -794,6 +842,7 @@ object PptxLayoutParser {
             rels = rels,
             theme = theme,
             mediaMap = mediaMap,
+            slidePathToIndex = slidePathToIndex,
             placeholders = placeholders,
             masterData = masterData,
             slideNumber = slideNumber,
@@ -817,6 +866,7 @@ object PptxLayoutParser {
     rels: Map<String, String>,
     theme: PptxThemePalette,
     mediaMap: Map<String, String>,
+    slidePathToIndex: Map<String, Int>,
     placeholders: Map<String, PlaceholderDefaults>,
     masterData: MasterOrLayoutData?,
     slideNumber: Int,
@@ -832,24 +882,24 @@ object PptxLayoutParser {
           "grpSpPr" -> groupXfrm = parseXfrmContainer(parser)
           "sp" -> runCatching {
             parseShapeElement(
-              parser, rels, theme, mediaMap, placeholders, masterData, slideNumber,
+              parser, rels, theme, mediaMap, slidePathToIndex, placeholders, masterData, slideNumber,
               null, skipPlaceholdersInElements = false, isConnector = false
             )?.let { childElements.add(it) }
           }.onFailure { skipToDepth(parser, startDepth + 1) }
           "cxnSp" -> runCatching {
             parseShapeElement(
-              parser, rels, theme, mediaMap, placeholders, masterData, slideNumber,
+              parser, rels, theme, mediaMap, slidePathToIndex, placeholders, masterData, slideNumber,
               null, skipPlaceholdersInElements = false, isConnector = true
             )?.let { childElements.add(it) }
           }.onFailure { skipToDepth(parser, startDepth + 1) }
           "pic" -> runCatching {
-            parsePicElement(parser, rels, theme, mediaMap)?.let { childElements.add(it) }
+            parsePicElement(parser, rels, theme, mediaMap, slidePathToIndex)?.let { childElements.add(it) }
           }.onFailure { skipToDepth(parser, startDepth + 1) }
           "graphicFrame" -> runCatching {
-            parseGraphicFrame(parser, theme)?.let { childElements.add(it) }
+            parseGraphicFrame(parser, rels, theme, slidePathToIndex)?.let { childElements.add(it) }
           }.onFailure { skipToDepth(parser, startDepth + 1) }
           "grpSp" -> runCatching {
-            parseGroupElement(parser, rels, theme, mediaMap, placeholders, masterData, slideNumber, childElements)
+            parseGroupElement(parser, rels, theme, mediaMap, slidePathToIndex, placeholders, masterData, slideNumber, childElements)
           }.onFailure { skipToDepth(parser, startDepth + 1) }
           else -> skipCurrentElement(parser)
         }
@@ -886,6 +936,7 @@ object PptxLayoutParser {
     rels: Map<String, String>,
     theme: PptxThemePalette,
     mediaMap: Map<String, String>,
+    slidePathToIndex: Map<String, Int>,
     placeholders: Map<String, PlaceholderDefaults>,
     masterData: MasterOrLayoutData?,
     slideNumber: Int,
@@ -894,6 +945,9 @@ object PptxLayoutParser {
     isConnector: Boolean,
   ): PptxShapeElement? {
     val startDepth = parser.depth
+    var spid = ""
+    var spName = ""
+    var shapeHyperlink: PptxHyperlinkAction? = null
     var phType: String? = null
     var phIdx: String? = null
     var isPlaceholder = false
@@ -920,6 +974,17 @@ object PptxLayoutParser {
     while (event != XmlPullParser.END_DOCUMENT) {
       if (event == XmlPullParser.START_TAG) {
         when (localName(parser.name)) {
+          "cNvPr" -> {
+            if (spid.isEmpty()) {
+              spid = attrValue(parser, "id").orEmpty()
+              spName = attrValue(parser, "name").orEmpty()
+            }
+          }
+          "hlinkClick" -> {
+            if (shapeHyperlink == null) {
+              shapeHyperlink = parseHyperlinkAction(parser, rels, slidePathToIndex)
+            }
+          }
           "ph" -> {
             isPlaceholder = true
             phType = attrValue(parser, "type")
@@ -1014,6 +1079,8 @@ object PptxLayoutParser {
             val defaultAlign = phDefaults?.defaultAlign ?: if (isTitlePh || isSubTitlePh) "center" else "left"
             val txBody = parseTxBody(
               parser = parser,
+              rels = rels,
+              slidePathToIndex = slidePathToIndex,
               theme = theme,
               defaultFontSizePt = defaultSize,
               defaultColorHex = defaultColor,
@@ -1073,13 +1140,16 @@ object PptxLayoutParser {
       0f
     }
 
-    // Skip invisible empty shapes with no fill, no border, and no text
+    // Skip invisible empty shapes with no fill, no border, no text, and no hyperlink
     val hasAnyText = paragraphs.any { p -> p.runs.any { it.text.isNotEmpty() } }
-    if (finalFill is PptxFill.None && finalStrokeColor == null && !hasAnyText) {
+    if (finalFill is PptxFill.None && finalStrokeColor == null && !hasAnyText && shapeHyperlink == null) {
       return null
     }
 
     return PptxShapeElement(
+      spid = spid,
+      name = spName,
+      hyperlink = shapeHyperlink,
       xEmu = finalXfrm.x,
       yEmu = finalXfrm.y,
       cxEmu = finalXfrm.cx,
@@ -1129,10 +1199,16 @@ object PptxLayoutParser {
     rels: Map<String, String>,
     theme: PptxThemePalette,
     mediaMap: Map<String, String>,
+    slidePathToIndex: Map<String, Int>,
   ): PptxImageElement? {
     val startDepth = parser.depth
+    var spid = ""
+    var spName = ""
+    var hyperlink: PptxHyperlinkAction? = null
     var xfrm = Xfrm()
     var mediaName: String? = null
+    var mediaKind: String? = null
+    var mediaSourceFileName: String? = null
     var cropL = 0f
     var cropT = 0f
     var cropR = 0f
@@ -1145,6 +1221,47 @@ object PptxLayoutParser {
     while (event != XmlPullParser.END_DOCUMENT) {
       if (event == XmlPullParser.START_TAG) {
         when (localName(parser.name)) {
+          "cNvPr" -> {
+            if (spid.isEmpty()) {
+              spid = attrValue(parser, "id").orEmpty()
+              spName = attrValue(parser, "name").orEmpty()
+            }
+          }
+          "hlinkClick" -> {
+            if (hyperlink == null) {
+              hyperlink = parseHyperlinkAction(parser, rels, slidePathToIndex)
+            }
+          }
+          "audioFile" -> {
+            mediaKind = "audio"
+            val rId = attrValue(parser, "link") ?: attrValue(parser, "embed")
+            val target = rId?.let { rels[it] }
+            if (!target.isNullOrBlank()) {
+              mediaSourceFileName = mediaMap[target.lowercase()] ?: mediaSourceFileName
+            }
+          }
+          "videoFile" -> {
+            mediaKind = "video"
+            val rId = attrValue(parser, "link") ?: attrValue(parser, "embed")
+            val target = rId?.let { rels[it] }
+            if (!target.isNullOrBlank()) {
+              mediaSourceFileName = mediaMap[target.lowercase()] ?: mediaSourceFileName
+            }
+          }
+          "media" -> {
+            val rId = attrValue(parser, "embed") ?: attrValue(parser, "link")
+            val target = rId?.let { rels[it] }
+            if (!target.isNullOrBlank()) {
+              val resolved = mediaMap[target.lowercase()]
+              if (resolved != null) {
+                mediaSourceFileName = resolved
+                if (mediaKind == null) {
+                  val ext = resolved.substringAfterLast('.', "").lowercase()
+                  mediaKind = if (ext in setOf("mp4", "webm")) "video" else "audio"
+                }
+              }
+            }
+          }
           "blip" -> {
             val embedId = attrValue(parser, "embed") ?: attrValue(parser, "link")
             val targetPath = embedId?.let { rels[it] }
@@ -1175,10 +1292,13 @@ object PptxLayoutParser {
       event = parser.next()
     }
 
-    val resolvedMedia = mediaName ?: return null
+    if (mediaName == null && mediaSourceFileName == null) return null
     if (xfrm.cx <= 0L || xfrm.cy <= 0L) return null
 
     return PptxImageElement(
+      spid = spid,
+      name = spName,
+      hyperlink = hyperlink,
       xEmu = xfrm.x,
       yEmu = xfrm.y,
       cxEmu = xfrm.cx,
@@ -1186,7 +1306,7 @@ object PptxLayoutParser {
       rotationDeg = xfrm.rotDeg,
       flipH = xfrm.flipH,
       flipV = xfrm.flipV,
-      mediaFileName = resolvedMedia,
+      mediaFileName = mediaName.orEmpty(),
       cropLeftPct = cropL.coerceIn(0f, 45f),
       cropTopPct = cropT.coerceIn(0f, 45f),
       cropRightPct = cropR.coerceIn(0f, 45f),
@@ -1194,14 +1314,21 @@ object PptxLayoutParser {
       presetGeom = presetGeom,
       strokeColorHex = strokeColor,
       strokeWidthPt = strokeWidthPt,
+      mediaKind = mediaKind,
+      mediaSourceFileName = mediaSourceFileName,
     )
   }
 
   private fun parseGraphicFrame(
     parser: XmlPullParser,
+    rels: Map<String, String>,
     theme: PptxThemePalette,
+    slidePathToIndex: Map<String, Int>,
   ): PptxTableElement? {
     val startDepth = parser.depth
+    var spid = ""
+    var spName = ""
+    var hyperlink: PptxHyperlinkAction? = null
     var xfrm = Xfrm()
     val colWidths = mutableListOf<Long>()
     val rows = mutableListOf<PptxTableRow>()
@@ -1213,6 +1340,17 @@ object PptxLayoutParser {
     while (event != XmlPullParser.END_DOCUMENT) {
       if (event == XmlPullParser.START_TAG) {
         when (localName(parser.name)) {
+          "cNvPr" -> {
+            if (spid.isEmpty()) {
+              spid = attrValue(parser, "id").orEmpty()
+              spName = attrValue(parser, "name").orEmpty()
+            }
+          }
+          "hlinkClick" -> {
+            if (hyperlink == null) {
+              hyperlink = parseHyperlinkAction(parser, rels, slidePathToIndex)
+            }
+          }
           "xfrm" -> xfrm = parseXfrmElement(parser)
           "tbl" -> hasTable = true
           "tblPr" -> {
@@ -1223,7 +1361,7 @@ object PptxLayoutParser {
             attrLong(parser, "w")?.takeIf { it > 0L }?.let { colWidths.add(it) }
           }
           "tr" -> if (hasTable) {
-            rows.add(parseTableRow(parser, theme))
+            rows.add(parseTableRow(parser, rels, theme, slidePathToIndex))
           }
         }
       } else if (event == XmlPullParser.END_TAG && parser.depth == startDepth) {
@@ -1235,6 +1373,9 @@ object PptxLayoutParser {
     if (!hasTable || rows.isEmpty() || xfrm.cx <= 0L) return null
     val resolvedCy = if (xfrm.cy > 0L) xfrm.cy else rows.sumOf { it.heightEmu }.coerceAtLeast(370840L)
     return PptxTableElement(
+      spid = spid,
+      name = spName,
+      hyperlink = hyperlink,
       xEmu = xfrm.x,
       yEmu = xfrm.y,
       cxEmu = xfrm.cx,
@@ -1247,14 +1388,19 @@ object PptxLayoutParser {
     )
   }
 
-  private fun parseTableRow(parser: XmlPullParser, theme: PptxThemePalette): PptxTableRow {
+  private fun parseTableRow(
+    parser: XmlPullParser,
+    rels: Map<String, String>,
+    theme: PptxThemePalette,
+    slidePathToIndex: Map<String, Int>,
+  ): PptxTableRow {
     val startDepth = parser.depth
     val heightEmu = attrLong(parser, "h") ?: 370840L
     val cells = mutableListOf<PptxTableCell>()
     var event = parser.next()
     while (event != XmlPullParser.END_DOCUMENT) {
       if (event == XmlPullParser.START_TAG && localName(parser.name) == "tc") {
-        cells.add(parseTableCell(parser, theme))
+        cells.add(parseTableCell(parser, rels, theme, slidePathToIndex))
       } else if (event == XmlPullParser.END_TAG && parser.depth == startDepth) {
         break
       }
@@ -1263,7 +1409,12 @@ object PptxLayoutParser {
     return PptxTableRow(heightEmu = heightEmu, cells = cells)
   }
 
-  private fun parseTableCell(parser: XmlPullParser, theme: PptxThemePalette): PptxTableCell {
+  private fun parseTableCell(
+    parser: XmlPullParser,
+    rels: Map<String, String>,
+    theme: PptxThemePalette,
+    slidePathToIndex: Map<String, Int>,
+  ): PptxTableCell {
     val startDepth = parser.depth
     val gridSpan = (attrInt(parser, "gridSpan") ?: 1).coerceAtLeast(1)
     val rowSpan = (attrInt(parser, "rowSpan") ?: 1).coerceAtLeast(1)
@@ -1287,6 +1438,8 @@ object PptxLayoutParser {
           "txBody" -> {
             val body = parseTxBody(
               parser = parser,
+              rels = rels,
+              slidePathToIndex = slidePathToIndex,
               theme = theme,
               defaultFontSizePt = 14f,
               defaultColorHex = theme.resolveSchemeColor("tx1"),
@@ -1365,6 +1518,8 @@ object PptxLayoutParser {
 
   private fun parseTxBody(
     parser: XmlPullParser,
+    rels: Map<String, String>,
+    slidePathToIndex: Map<String, Int>,
     theme: PptxThemePalette,
     defaultFontSizePt: Float,
     defaultColorHex: String,
@@ -1396,6 +1551,8 @@ object PptxLayoutParser {
             paragraphs.add(
               parseParagraph(
                 parser = parser,
+                rels = rels,
+                slidePathToIndex = slidePathToIndex,
                 theme = theme,
                 defaultFontSizePt = defaultFontSizePt,
                 defaultColorHex = defaultColorHex,
@@ -1416,6 +1573,8 @@ object PptxLayoutParser {
 
   private fun parseParagraph(
     parser: XmlPullParser,
+    rels: Map<String, String>,
+    slidePathToIndex: Map<String, Int>,
     theme: PptxThemePalette,
     defaultFontSizePt: Float,
     defaultColorHex: String,
@@ -1478,6 +1637,8 @@ object PptxLayoutParser {
             val fieldType = if (isField) attrValue(parser, "type") else null
             parseTextRun(
               parser = parser,
+              rels = rels,
+              slidePathToIndex = slidePathToIndex,
               theme = theme,
               defaultFontSizePt = defaultFontSizePt,
               defaultColorHex = defaultColorHex,
@@ -1512,6 +1673,8 @@ object PptxLayoutParser {
 
   private fun parseTextRun(
     parser: XmlPullParser,
+    rels: Map<String, String>,
+    slidePathToIndex: Map<String, Int>,
     theme: PptxThemePalette,
     defaultFontSizePt: Float,
     defaultColorHex: String,
@@ -1527,6 +1690,7 @@ object PptxLayoutParser {
     var colorHex = defaultColorHex
     var colorAlpha = 1f
     var fontFamily: String? = null
+    var hyperlink: PptxHyperlinkAction? = null
     val textBuilder = StringBuilder()
 
     var event = parser.next()
@@ -1548,6 +1712,9 @@ object PptxLayoutParser {
                   "solidFill" -> parseSolidFillColor(parser, theme)?.let {
                     colorHex = it.hex
                     colorAlpha = it.alpha
+                  }
+                  "hlinkClick" -> {
+                    hyperlink = parseHyperlinkAction(parser, rels, slidePathToIndex) ?: hyperlink
                   }
                   "latin", "ea" -> {
                     val tf = attrValue(parser, "typeface")
@@ -1592,7 +1759,29 @@ object PptxLayoutParser {
       colorHex = colorHex,
       colorAlpha = colorAlpha,
       fontFamily = fontFamily,
+      hyperlink = hyperlink,
     )
+  }
+
+  private fun parseHyperlinkAction(
+    parser: XmlPullParser,
+    rels: Map<String, String>,
+    slidePathToIndex: Map<String, Int>,
+  ): PptxHyperlinkAction? {
+    val action = attrValue(parser, "action").orEmpty()
+    val rId = attrValue(parser, "id")
+    if (action.startsWith("ppaction://hlinkshowjump", ignoreCase = true)) {
+      val jump = action.substringAfter("jump=", "").substringBefore('&').lowercase()
+      if (jump.isNotBlank()) return PptxHyperlinkAction.ShowJump(jump)
+    }
+    if (action.startsWith("ppaction://hlinksldjump", ignoreCase = true) || rId != null) {
+      val target = rId?.let { rels[it] }
+      if (!target.isNullOrBlank()) {
+        val idx = slidePathToIndex[target.lowercase()]
+        if (idx != null) return PptxHyperlinkAction.SlideJump(idx)
+      }
+    }
+    return null
   }
 
   private fun parseBackground(

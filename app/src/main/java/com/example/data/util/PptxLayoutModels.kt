@@ -129,6 +129,7 @@ data class PptxTextRun(
   val colorAlpha: Float = 1f,
   val fontFamily: String? = null,
   val isLineBreak: Boolean = false,
+  val hyperlink: PptxHyperlinkAction? = null,
 )
 
 data class PptxParagraph(
@@ -146,6 +147,9 @@ data class PptxParagraph(
 )
 
 sealed interface PptxElement {
+  val spid: String
+  val name: String
+  val hyperlink: PptxHyperlinkAction?
   val xEmu: Long
   val yEmu: Long
   val cxEmu: Long
@@ -156,6 +160,9 @@ sealed interface PptxElement {
 }
 
 data class PptxShapeElement(
+  override val spid: String = "",
+  override val name: String = "",
+  override val hyperlink: PptxHyperlinkAction? = null,
   override val xEmu: Long,
   override val yEmu: Long,
   override val cxEmu: Long,
@@ -180,6 +187,9 @@ data class PptxShapeElement(
 ) : PptxElement
 
 data class PptxImageElement(
+  override val spid: String = "",
+  override val name: String = "",
+  override val hyperlink: PptxHyperlinkAction? = null,
   override val xEmu: Long,
   override val yEmu: Long,
   override val cxEmu: Long,
@@ -195,6 +205,8 @@ data class PptxImageElement(
   val presetGeom: String? = null,
   val strokeColorHex: String? = null,
   val strokeWidthPt: Float = 0f,
+  val mediaKind: String? = null, // "audio" | "video" | null
+  val mediaSourceFileName: String? = null,
 ) : PptxElement
 
 data class PptxCellBorder(
@@ -225,6 +237,9 @@ data class PptxTableRow(
 )
 
 data class PptxTableElement(
+  override val spid: String = "",
+  override val name: String = "",
+  override val hyperlink: PptxHyperlinkAction? = null,
   override val xEmu: Long,
   override val yEmu: Long,
   override val cxEmu: Long,
@@ -245,6 +260,8 @@ data class PptxSlidePage(
   val speakerNotes: String = "",
   val transitionType: String = "fade",
   val transitionDurationMs: Int = 400,
+  val transition: PptxTransitionSpec = PptxTransitionSpec(),
+  val timeline: PptxSlideTimeline = PptxSlideTimeline(),
 )
 
 data class PptxDeckDocument(

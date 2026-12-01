@@ -287,9 +287,10 @@ class DocxPcEngineTest {
     assertNotNull(imgRun?.image)
     assertTrue(imgRun!!.image!!.widthPx <= doc.pageSetup.contentWidthPx)
 
-    // Offline HTML rendering checks
+    // Offline HTML rendering checks (Mobile Reflow only + smooth horizontal table swipe)
     val html = DocxPcHtmlRenderer.renderDocumentHtml(doc, isDarkTheme = false)
-    assertTrue(html.contains("width: 794px;"))
+    assertTrue(html.contains("mode-reflow"))
+    assertFalse(html.contains("mode-print"))
     assertTrue(html.contains("'Times New Roman'"))
     assertTrue(html.contains("""colspan="2""""))
     assertTrue(html.contains("""rowspan="2""""))
@@ -297,9 +298,10 @@ class DocxPcEngineTest {
     assertTrue(html.contains("https://docx.local/media/image1.png"))
     assertTrue(html.contains("SỞ GIÁO DỤC VÀ ĐÀO TẠO"))
     assertTrue(html.contains("Trang 1 / 1"))
-    assertTrue(html.contains("zoom-stage"))
     assertTrue(html.contains("table-wrap"))
-    assertTrue(html.contains("window.setViewMode"))
+    assertTrue(html.contains("overflow-x: auto;"))
+    assertTrue(html.contains("width: max-content;"))
+    assertTrue(html.contains("touch-action: pan-x pan-y;"))
     assertTrue(html.contains("window.searchDocument"))
     assertTrue(html.contains("window.scrollToHeading"))
 

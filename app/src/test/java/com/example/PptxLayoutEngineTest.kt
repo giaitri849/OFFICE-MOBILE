@@ -254,6 +254,258 @@ class PptxLayoutEngineTest {
   }
 
   @Test
+  fun parsesOoxmlTransitionsAnimationsTriggersMotionPathsHyperlinksMediaAndOfflineSlideshowHtml() {
+    val pptxFile = tempFolder.newFile("pc_slideshow_engine.pptx")
+    val cacheDir = tempFolder.newFolder("app_cache_anim")
+    val fakeMp3 = byteArrayOf(0x49, 0x44, 0x33, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00)
+
+    val zipBytes = buildZip(
+      mapOf(
+        "ppt/presentation.xml" to """
+          <p:presentation xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                          xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+            <p:sldIdLst>
+              <p:sldId id="256" r:id="rId1"/>
+              <p:sldId id="257" r:id="rId2"/>
+            </p:sldIdLst>
+            <p:sldSz cx="12192000" cy="6858000"/>
+          </p:presentation>
+        """.trimIndent().toByteArray(),
+        "ppt/_rels/presentation.xml.rels" to """
+          <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rId1" Target="slides/slide1.xml"/>
+            <Relationship Id="rId2" Target="slides/slide2.xml"/>
+          </Relationships>
+        """.trimIndent().toByteArray(),
+        "ppt/slides/_rels/slide1.xml.rels" to """
+          <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+            <Relationship Id="rIdJump2" Target="slide2.xml"/>
+            <Relationship Id="rIdSound1" Target="../media/chime.mp3"/>
+          </Relationships>
+        """.trimIndent().toByteArray(),
+        "ppt/media/chime.mp3" to fakeMp3,
+        "ppt/slides/slide1.xml" to """
+          <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                 xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main"
+                 xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+                 xmlns:mc="http://schemas.openxmlformats.org/markup-compatibility/2006"
+                 xmlns:p14="http://schemas.microsoft.com/office/powerpoint/2010/main">
+            <p:cSld>
+              <p:spTree>
+                <p:sp>
+                  <p:nvSpPr>
+                    <p:cNvPr id="10" name="!!HeroTitle"/>
+                    <p:cNvSpPr/>
+                    <p:nvPr/>
+                  </p:nvSpPr>
+                  <p:spPr>
+                    <a:xfrm><a:off x="500000" y="400000"/><a:ext cx="6000000" cy="1200000"/></a:xfrm>
+                    <a:solidFill><a:srgbClr val="1D4ED8"/></a:solidFill>
+                  </p:spPr>
+                  <p:txBody>
+                    <a:bodyPr/>
+                    <a:p><a:r><a:t>Ý chính 1</a:t></a:r></a:p>
+                    <a:p><a:r><a:t>Ý chính 2</a:t></a:r></a:p>
+                  </p:txBody>
+                </p:sp>
+                <p:sp>
+                  <p:nvSpPr>
+                    <p:cNvPr id="99" name="BtnTrigger">
+                      <a:hlinkClick r:id="rIdJump2" action="ppaction://hlinksldjump"/>
+                    </p:cNvPr>
+                    <p:cNvSpPr/>
+                    <p:nvPr/>
+                  </p:nvSpPr>
+                  <p:spPr>
+                    <a:xfrm><a:off x="500000" y="2500000"/><a:ext cx="2000000" cy="700000"/></a:xfrm>
+                    <a:solidFill><a:srgbClr val="16A34A"/></a:solidFill>
+                  </p:spPr>
+                  <p:txBody><a:bodyPr/><a:p><a:r><a:t>Bấm nút</a:t></a:r></a:p></p:txBody>
+                </p:sp>
+              </p:spTree>
+            </p:cSld>
+            <mc:AlternateContent>
+              <mc:Choice Requires="p14">
+                <p:transition p14:dur="850" advTm="4000">
+                  <p14:cube dir="l"/>
+                  <p:sndAc><p:stSnd><p:snd r:embed="rIdSound1"/></p:stSnd></p:sndAc>
+                </p:transition>
+              </mc:Choice>
+              <mc:Fallback>
+                <p:transition spd="med"><p:fade/></p:transition>
+              </mc:Fallback>
+            </mc:AlternateContent>
+            <p:timing>
+              <p:tnLst>
+                <p:par>
+                  <p:cTn id="1" dur="indefinite" nodeType="tmRoot">
+                    <p:childTnLst>
+                      <p:seq>
+                        <p:cTn id="2" nodeType="mainSeq">
+                          <p:childTnLst>
+                            <p:par>
+                              <p:cTn id="3">
+                                <p:childTnLst>
+                                  <p:par>
+                                    <p:cTn id="4" presetID="2" presetClass="entr" presetSubtype="8" nodeType="clickEffect" dur="600" decel="50000">
+                                      <p:childTnLst>
+                                        <p:set>
+                                          <p:cBhvr>
+                                            <p:cTn id="5" dur="1"/>
+                                            <p:tgtEl><p:spTgt spid="10"><p:txEl><p:pRg st="0" end="0"/></p:txEl></p:spTgt></p:tgtEl>
+                                          </p:cBhvr>
+                                        </p:set>
+                                      </p:childTnLst>
+                                    </p:cTn>
+                                  </p:par>
+                                  <p:par>
+                                    <p:cTn id="6" presetID="10" presetClass="emph" nodeType="afterEffect" dur="500">
+                                      <p:childTnLst>
+                                        <p:animScale>
+                                          <p:cBhvr>
+                                            <p:cTn id="7" dur="500"/>
+                                            <p:tgtEl><p:spTgt spid="10"/></p:tgtEl>
+                                          </p:cBhvr>
+                                          <p:by x="130000" y="130000"/>
+                                        </p:animScale>
+                                      </p:childTnLst>
+                                    </p:cTn>
+                                  </p:par>
+                                </p:childTnLst>
+                              </p:cTn>
+                            </p:par>
+                            <p:par>
+                              <p:cTn id="8">
+                                <p:childTnLst>
+                                  <p:par>
+                                    <p:cTn id="9" presetID="1" presetClass="path" nodeType="clickEffect" dur="1200">
+                                      <p:childTnLst>
+                                        <p:animMotion origin="layout" path="M 0 0 L 0.25 0.1 E">
+                                          <p:cBhvr>
+                                            <p:cTn id="10" dur="1200"/>
+                                            <p:tgtEl><p:spTgt spid="10"/></p:tgtEl>
+                                          </p:cBhvr>
+                                        </p:animMotion>
+                                      </p:childTnLst>
+                                    </p:cTn>
+                                  </p:par>
+                                </p:childTnLst>
+                              </p:cTn>
+                            </p:par>
+                          </p:childTnLst>
+                        </p:cTn>
+                      </p:seq>
+                      <p:seq>
+                        <p:cTn id="20" nodeType="interactiveSeq">
+                          <p:stCondLst>
+                            <p:cond evt="onClick"><p:tgtEl><p:spTgt spid="99"/></p:tgtEl></p:cond>
+                          </p:stCondLst>
+                          <p:childTnLst>
+                            <p:par>
+                              <p:cTn id="21">
+                                <p:childTnLst>
+                                  <p:par>
+                                    <p:cTn id="22" presetID="23" presetClass="entr" nodeType="clickEffect" dur="450">
+                                      <p:childTnLst>
+                                        <p:set>
+                                          <p:cBhvr>
+                                            <p:cTn id="23" dur="1"/>
+                                            <p:tgtEl><p:spTgt spid="10"><p:txEl><p:pRg st="1" end="1"/></p:txEl></p:spTgt></p:tgtEl>
+                                          </p:cBhvr>
+                                        </p:set>
+                                      </p:childTnLst>
+                                    </p:cTn>
+                                  </p:par>
+                                </p:childTnLst>
+                              </p:cTn>
+                            </p:par>
+                          </p:childTnLst>
+                        </p:cTn>
+                      </p:seq>
+                    </p:childTnLst>
+                  </p:cTn>
+                </p:par>
+              </p:tnLst>
+            </p:timing>
+          </p:sld>
+        """.trimIndent().toByteArray(),
+        "ppt/slides/slide2.xml" to """
+          <p:sld xmlns:p="http://schemas.openxmlformats.org/presentationml/2006/main"
+                 xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main">
+            <p:cSld><p:spTree>
+              <p:sp>
+                <p:nvSpPr><p:cNvPr id="10" name="!!HeroTitle"/><p:cNvSpPr/><p:nvPr/></p:nvSpPr>
+                <p:spPr><a:xfrm><a:off x="2000000" y="900000"/><a:ext cx="6000000" cy="1200000"/></a:xfrm></p:spPr>
+                <p:txBody><a:bodyPr/><a:p><a:r><a:t>Trang đích Morph</a:t></a:r></a:p></p:txBody>
+              </p:sp>
+            </p:spTree></p:cSld>
+            <p:transition spd="med"><p:morph/></p:transition>
+          </p:sld>
+        """.trimIndent().toByteArray(),
+      )
+    )
+    pptxFile.writeBytes(zipBytes)
+
+    val deck = PptxLayoutParser.parsePptx(pptxFile, cacheDir, "pc_slideshow_engine.pptx")
+    assertEquals(2, deck.slides.size)
+
+    val s1 = deck.slides[0]
+    // Verify cNvPr id, name, and hyperlink slide jump
+    val hero = s1.elements.filterIsInstance<PptxShapeElement>().first { it.spid == "10" }
+    assertEquals("!!HeroTitle", hero.name)
+    val btn = s1.elements.filterIsInstance<PptxShapeElement>().first { it.spid == "99" }
+    assertTrue(btn.hyperlink is com.example.data.util.PptxHyperlinkAction.SlideJump)
+    assertEquals(1, (btn.hyperlink as com.example.data.util.PptxHyperlinkAction.SlideJump).targetSlideIndex)
+
+    // Verify p14:cube transition + duration + advTm + extracted sound
+    assertEquals("cube", s1.transition.type)
+    assertEquals("l", s1.transition.dir)
+    assertEquals(850, s1.transition.durationMs)
+    assertEquals(4000, s1.transition.advTmMs)
+    assertNotNull(s1.transition.soundMediaFileName)
+    assertTrue(File(deck.cacheDirPath!!, s1.transition.soundMediaFileName!!).exists())
+
+    // Verify mainSeq steps (paragraph entrance + afterEffect animScale, and motion path step)
+    assertEquals(2, s1.timeline.mainSteps.size)
+    val step0 = s1.timeline.mainSteps[0].effects
+    assertEquals(2, step0.size)
+    assertEquals("entr", step0[0].presetClass)
+    assertEquals(2, step0[0].presetId)
+    assertEquals(0, step0[0].paraStart)
+    assertEquals("after", step0[1].triggerType)
+    assertEquals(1.3f, step0[1].scaleByX ?: 0f, 0.01f)
+
+    val step1 = s1.timeline.mainSteps[1].effects
+    assertEquals("path", step1[0].presetClass)
+    assertEquals("M 0 0 L 0.25 0.1 E", step1[0].motionPath)
+
+    // Verify interactiveSeq Trigger bound to spid="99"
+    assertEquals(1, s1.timeline.triggers.size)
+    assertEquals("99", s1.timeline.triggers[0].triggerSpid)
+    assertEquals(1, s1.timeline.triggers[0].steps.size)
+
+    // Verify 100% offline 60fps Slideshow HTML engine
+    val slideshowHtml = com.example.data.util.PptxSlideshowHtmlRenderer.renderSlideshowDocument(deck, startSlideIndex = 0)
+    assertTrue(slideshowHtml.contains("id=\"slide-prev\""))
+    assertTrue(slideshowHtml.contains("id=\"slide-curr\""))
+    assertTrue(slideshowHtml.contains("data-spid=\\\"10\\\""))
+    assertTrue(slideshowHtml.contains("data-para-idx=\\\"0\\\""))
+    assertTrue(slideshowHtml.contains("data-hlink=\\\"slide:1\\\""))
+    assertTrue(slideshowHtml.contains("runMorphTransition"))
+    assertTrue(slideshowHtml.contains("parseMotionPathSegments"))
+    assertTrue(slideshowHtml.contains("window.cleanupSlideshow"))
+    val externalUrls = Regex("""https?://[^\s"'<>\\]+""")
+      .findAll(slideshowHtml)
+      .map { it.value }
+      .filterNot { it.startsWith(PptxHtmlRenderer.LOCAL_BASE_URL) }
+      .toList()
+    assertTrue("Found forbidden external URLs in offline Slideshow HTML: $externalUrls", externalUrls.isEmpty())
+
+    PptxLayoutParser.cleanupCacheDir(deck.cacheDirPath, cacheDir)
+    assertFalse(File(deck.cacheDirPath).exists())
+  }
+
+  @Test
   fun detectsLegacyBinaryPptSafely() {
     val legacyPpt = tempFolder.newFile("old_presentation.ppt")
     val cacheDir = tempFolder.newFolder("cache_legacy")

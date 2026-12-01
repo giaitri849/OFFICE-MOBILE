@@ -15,6 +15,24 @@ object PptxHtmlRenderer {
   const val LOCAL_BASE_URL = "https://pptx.local/"
   const val LOCAL_MEDIA_PREFIX = "https://pptx.local/media/"
 
+  fun renderSlideElementsHtml(
+    deck: PptxDeckDocument,
+    slide: PptxSlidePage,
+    isInteractiveSlideshow: Boolean = false,
+  ): String {
+    return buildString {
+      for (el in slide.elements) {
+        runCatching {
+          when (el) {
+            is PptxShapeElement -> append(renderShapeHtml(el, slide.slideNumber))
+            is PptxImageElement -> append(renderImageHtml(el, isInteractiveSlideshow))
+            is PptxTableElement -> append(renderTableHtml(el, deck.theme))
+          }
+        }
+      }
+    }
+  }
+
   fun renderSlideDocument(
     deck: PptxDeckDocument,
     slide: PptxSlidePage,
@@ -25,17 +43,7 @@ object PptxHtmlRenderer {
     val canvasW = deck.canvasWidthPx
     val canvasH = deck.canvasHeightPx
     val bgCss = buildBackgroundCss(slide.background)
-    val elementsHtml = buildString {
-      for (el in slide.elements) {
-        runCatching {
-          when (el) {
-            is PptxShapeElement -> append(renderShapeHtml(el))
-            is PptxImageElement -> append(renderImageHtml(el))
-            is PptxTableElement -> append(renderTableHtml(el, deck.theme))
-          }
-        }
-      }
-    }
+    val elementsHtml = renderSlideElementsHtml(deck, slide, isInteractiveSlideshow = isSlideshow)
 
     val animClass = if (isSlideshow && transitionDirection != 0) {
       when (slide.transitionType) {
@@ -308,7 +316,7 @@ object PptxHtmlRenderer {
 </html>"""
   }
 
-  private fun buildBackgroundCss(bg: PptxBackground): String = when (bg) {
+  internal fun buildBackgroundCss(bg: PptxBackground): String = when (bg) {
     is PptxBackground.Solid -> "background-color: ${safeColor(bg.hexColor, "#FFFFFF")};"
     is PptxBackground.Gradient -> {
       val stopsCss = bg.stops.joinToString(", ") { stop ->
@@ -322,7 +330,15 @@ object PptxHtmlRenderer {
     }
   }
 
-  private fun renderShapeHtml(el: PptxShapeElement): String {
+  private fun buildElementIdentityAttrs(el: PptxElement): String = buildString {
+    if (el.spid.isNotBlank()) append(""" data-spid="${escapeAttr(el.spid)}"""")
+    if (el.name.isNotBlank()) append(""" data-spname="${escapeAttr(el.name)}"""")
+    el.hyperlink?.let { hl ->
+      append(""" data-hlink="${escapeAttr(hl.toDataAttrValue())}"""")
+    }
+  }
+
+  private fun renderShapeHtml(el: PptxShapeElement, slideNumber: Int): String {
     val left = EmuMetrics.emuToPx(el.xEmu)
     val top = EmuMetrics.emuToPx(el.yEmu)
     val w = EmuMetrics.emuToPx(el.cxEmu).coerceAtLeast(2.0)
@@ -331,7 +347,7 @@ object PptxHtmlRenderer {
     val boxTransform = buildTransformCss(el.rotationDeg, el.flipH, el.flipV)
     val hasVisualShape = el.fill !is PptxFill.None || (el.strokeColorHex != null && el.strokeWidthPt > 0f) || el.isConnector
 
-    val svgPart = if (hasVisualShape) buildShapeSvg(el, w, h) else ""
+    val svgPart = if (hasVisualShape) buildShapeSvg(el, w, h, slideNumber) else ""
     val textPart = if (el.paragraphs.any { p -> p.runs.any { it.text.isNotEmpty() } }) {
       val justify = when (el.verticalAlign) {
         "middle" -> "center"
@@ -342,17 +358,17 @@ object PptxHtmlRenderer {
       val padR = EmuMetrics.ptToPx(el.insets.rightPt)
       val padB = EmuMetrics.ptToPx(el.insets.bottomPt)
       val padL = EmuMetrics.ptToPx(el.insets.leftPt)
-      // Counter-flip text if the shape container was flipped so text stays readable
       val textFlip = buildTransformCss(0f, el.flipH, el.flipV)
       val wrapStyle = if (el.wordWrap) "" else "white-space: nowrap;"
-      """<div class="shape-text" style="justify-content:$justify; padding:${fmt(padT)}px ${fmt(padR)}px ${fmt(padB)}px ${fmt(padL)}px; $textFlip $wrapStyle">${renderParagraphsHtml(el.paragraphs)}</div>"""
+      """<div class="shape-text" style="justify-content:$justify; padding:${fmt(padT)}px ${fmt(padR)}px ${fmt(padB)}px ${fmt(padL)}px; $textFlip $wrapStyle">${renderParagraphsHtml(el.paragraphs, includeParaIndex = true)}</div>"""
     } else ""
 
-    return """<div class="el-box" style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; $boxTransform">$svgPart$textPart</div>"""
+    val idAttrs = buildElementIdentityAttrs(el)
+    return """<div class="el-box"$idAttrs style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; $boxTransform">$svgPart$textPart</div>"""
   }
 
-  private fun buildShapeSvg(el: PptxShapeElement, w: Double, h: Double): String {
-    val uid = "s${(el.xEmu xor el.yEmu xor el.cxEmu).toString().replace("-", "n")}"
+  private fun buildShapeSvg(el: PptxShapeElement, w: Double, h: Double, slideNumber: Int): String {
+    val uid = "s${slideNumber}_${el.spid}_${(el.xEmu xor el.yEmu xor el.cxEmu).toString().replace("-", "n")}"
     val defs = StringBuilder()
     val fillAttr = when (val f = el.fill) {
       PptxFill.None -> "none"
@@ -497,7 +513,7 @@ object PptxHtmlRenderer {
     return """<polygon points="$pts" fill="$fill" stroke="$stroke" stroke-width="${fmt(strokePx)}" $dashAttr/>"""
   }
 
-  private fun renderImageHtml(el: PptxImageElement): String {
+  private fun renderImageHtml(el: PptxImageElement, isInteractiveSlideshow: Boolean): String {
     val left = EmuMetrics.emuToPx(el.xEmu)
     val top = EmuMetrics.emuToPx(el.yEmu)
     val w = EmuMetrics.emuToPx(el.cxEmu).coerceAtLeast(2.0)
@@ -512,7 +528,29 @@ object PptxHtmlRenderer {
       "border: ${fmt(EmuMetrics.ptToPx(el.strokeWidthPt))}px solid ${safeColor(el.strokeColorHex, "#CBD5E1")};"
     } else ""
 
-    val imgUrl = "$LOCAL_MEDIA_PREFIX${escapeAttr(el.mediaFileName)}"
+    val idAttrs = buildElementIdentityAttrs(el)
+    val posterUrl = if (el.mediaFileName.isNotBlank()) "$LOCAL_MEDIA_PREFIX${escapeAttr(el.mediaFileName)}" else ""
+
+    // Embedded Video element
+    if (el.mediaKind == "video" && !el.mediaSourceFileName.isNullOrBlank()) {
+      val videoUrl = "$LOCAL_MEDIA_PREFIX${escapeAttr(el.mediaSourceFileName)}"
+      val posterAttr = if (posterUrl.isNotEmpty()) """ poster="$posterUrl"""" else ""
+      val controlsAttr = if (isInteractiveSlideshow) "" else ""
+      val badge = """<div class="media-badge media-play-btn" data-media-toggle="${escapeAttr(el.spid)}" style="position:absolute;right:10px;bottom:10px;background:rgba(15,23,42,0.78);color:#fff;border-radius:999px;padding:6px 12px;font-size:13px;font-weight:700;display:flex;align-items:center;gap:5px;pointer-events:auto;">&#9654; Video</div>"""
+      return """<div class="el-box media-box media-video-box"$idAttrs data-media-kind="video" style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; overflow:hidden; background:#000; $borderRadius $borderCss $transform"><video class="pptx-media-video" data-media-spid="${escapeAttr(el.spid)}" src="$videoUrl"$posterAttr playsinline preload="metadata"$controlsAttr style="width:100%;height:100%;object-fit:contain;display:block;"></video>$badge</div>"""
+    }
+
+    // Embedded Audio element
+    if (el.mediaKind == "audio" && !el.mediaSourceFileName.isNullOrBlank()) {
+      val audioUrl = "$LOCAL_MEDIA_PREFIX${escapeAttr(el.mediaSourceFileName)}"
+      val visual = if (posterUrl.isNotEmpty()) {
+        """<img src="$posterUrl" alt="Audio" decoding="async" style="width:100%;height:100%;object-fit:contain;display:block;"/>"""
+      } else {
+        """<div style="width:100%;height:100%;display:flex;align-items:center;justify-content:center;background:rgba(15,23,42,0.82);border-radius:12px;color:#FFFFFF;"><svg viewBox="0 0 24 24" width="60%" height="60%" fill="currentColor"><path d="M3 9v6h4l5 5V4L7 9H3zm13.5 3c0-1.77-1.02-3.29-2.5-4.03v8.05c1.48-.73 2.5-2.25 2.5-4.02zM14 3.23v2.06c2.89.86 5 3.54 5 6.71s-2.11 5.85-5 6.71v2.06c4.01-.91 7-4.49 7-8.77s-2.99-7.86-7-8.77z"/></svg></div>"""
+      }
+      return """<div class="el-box media-box media-audio-box"$idAttrs data-media-kind="audio" data-media-toggle="${escapeAttr(el.spid)}" style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; overflow:hidden; cursor:pointer; $borderRadius $borderCss $transform">$visual<audio class="pptx-media-audio" data-media-spid="${escapeAttr(el.spid)}" src="$audioUrl" preload="metadata"></audio></div>"""
+    }
+
     val hasCrop = el.cropLeftPct > 0.5f || el.cropTopPct > 0.5f || el.cropRightPct > 0.5f || el.cropBottomPct > 0.5f
     val imgStyle = if (hasCrop) {
       val visW = (100f - el.cropLeftPct - el.cropRightPct).coerceAtLeast(10f)
@@ -526,7 +564,7 @@ object PptxHtmlRenderer {
       "width:100%; height:100%; object-fit:fill; display:block;"
     }
 
-    return """<div class="el-box" style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; overflow:hidden; $borderRadius $borderCss $transform"><img src="$imgUrl" alt="" decoding="async" style="$imgStyle"/></div>"""
+    return """<div class="el-box"$idAttrs style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; overflow:hidden; $borderRadius $borderCss $transform"><img src="$posterUrl" alt="" decoding="async" style="$imgStyle"/></div>"""
   }
 
   private fun renderTableHtml(el: PptxTableElement, theme: PptxThemePalette): String {
@@ -573,14 +611,15 @@ object PptxHtmlRenderer {
           val colspanAttr = if (cell.gridSpan > 1) """ colspan="${cell.gridSpan}"""" else ""
           val rowspanAttr = if (cell.rowSpan > 1) """ rowspan="${cell.rowSpan}"""" else ""
           append(
-            """<td$colspanAttr$rowspanAttr style="$bgCss border-top:$bTop; border-right:$bRight; border-bottom:$bBottom; border-left:$bLeft; vertical-align:${cell.verticalAlign}; padding:${fmt(padT)}px ${fmt(padR)}px ${fmt(padB)}px ${fmt(padL)}px;">${renderParagraphsHtml(cell.paragraphs)}</td>"""
+            """<td$colspanAttr$rowspanAttr style="$bgCss border-top:$bTop; border-right:$bRight; border-bottom:$bBottom; border-left:$bLeft; vertical-align:${cell.verticalAlign}; padding:${fmt(padT)}px ${fmt(padR)}px ${fmt(padB)}px ${fmt(padL)}px;">${renderParagraphsHtml(cell.paragraphs, includeParaIndex = false)}</td>"""
           )
         }
         append("</tr>")
       }
     }
 
-    return """<div class="el-box" style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; $transform"><table class="pptx-table">$colGroup<tbody>$rowsHtml</tbody></table></div>"""
+    val idAttrs = buildElementIdentityAttrs(el)
+    return """<div class="el-box"$idAttrs style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; $transform"><table class="pptx-table">$colGroup<tbody>$rowsHtml</tbody></table></div>"""
   }
 
   private fun cellBorderCss(border: PptxCellBorder?): String? {
@@ -593,10 +632,10 @@ object PptxHtmlRenderer {
     return "${fmt(EmuMetrics.ptToPx(border.widthPt).coerceIn(0.8, 5.0))}px $style ${safeColor(border.colorHex, "#94A3B8")}"
   }
 
-  private fun renderParagraphsHtml(paragraphs: List<PptxParagraph>): String {
+  private fun renderParagraphsHtml(paragraphs: List<PptxParagraph>, includeParaIndex: Boolean = true): String {
     val sb = StringBuilder()
     val autoCounters = HashMap<Int, Int>()
-    for (p in paragraphs) {
+    paragraphs.forEachIndexed { pIdx, p ->
       val padLeftPx = EmuMetrics.ptToPx(p.marginLeftPt.coerceAtLeast(p.level * 14f))
       val spcBefPx = EmuMetrics.ptToPx(p.spaceBeforePt)
       val spcAftPx = EmuMetrics.ptToPx(p.spaceAfterPt)
@@ -615,7 +654,8 @@ object PptxHtmlRenderer {
         }
       }
 
-      sb.append("""<p class="para" style="text-align:${p.alignment}; padding-left:${fmt(padLeftPx)}px; margin-top:${fmt(spcBefPx)}px; margin-bottom:${fmt(spcAftPx)}px; $lineHeightCss">""")
+      val idxAttr = if (includeParaIndex) """ data-para-idx="$pIdx"""" else ""
+      sb.append("""<p class="para"$idxAttr style="text-align:${p.alignment}; padding-left:${fmt(padLeftPx)}px; margin-top:${fmt(spcBefPx)}px; margin-bottom:${fmt(spcAftPx)}px; $lineHeightCss">""")
       if (p.runs.isEmpty()) {
         sb.append("&nbsp;")
       } else {
@@ -634,15 +674,16 @@ object PptxHtmlRenderer {
           val style = if (run.isItalic) "italic" else "normal"
           val deco = when {
             run.isUnderline && run.isStrike -> "underline line-through"
-            run.isUnderline -> "underline"
+            run.isUnderline || run.hyperlink != null -> "underline"
             run.isStrike -> "line-through"
             else -> "none"
           }
           val fontCss = run.fontFamily?.takeIf { it.isNotBlank() }?.let {
             "font-family:'${escapeAttr(it)}', -apple-system, Roboto, sans-serif;"
           }.orEmpty()
+          val hlAttr = run.hyperlink?.let { """ class="hlink-run" data-hlink="${escapeAttr(it.toDataAttrValue())}"""" }.orEmpty()
           sb.append(
-            """<span style="font-size:${fmt(szPx)}px; font-weight:$weight; font-style:$style; text-decoration:$deco; color:${rgbaCss(run.colorHex, run.colorAlpha)}; $fontCss">${escapeHtml(run.text)}</span>"""
+            """<span$hlAttr style="font-size:${fmt(szPx)}px; font-weight:$weight; font-style:$style; text-decoration:$deco; color:${rgbaCss(run.colorHex, run.colorAlpha)}; $fontCss">${escapeHtml(run.text)}</span>"""
           )
         }
       }

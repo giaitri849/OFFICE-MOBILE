@@ -6,13 +6,9 @@ import kotlin.math.roundToInt
 /**
  * 100% offline HTML5 + CSS3 + JS renderer for Microsoft Word (.docx) documents.
  * - Zero CDN, zero external scripts/fonts/stylesheets.
- * - Dual instant viewing modes:
- *   1. "Trang in PC" (Print Layout - default): exact A4/Letter/Landscape paper width & margins,
- *      auto fitScale = (viewportWidth - 16) / pageWidthPx on load & rotation, smooth pinch-to-zoom &
- *      toolbar zoom (50%..300%), and explicit .zoom-stage bounding box + conditional margin centering
- *      so zooming NEVER clips the left margin or breaks table columns.
- *   2. "Khớp màn hình" (Mobile Reflow): 100% viewport text reflow with direct font-size zoom (80%..220%),
- *      horizontal-scroll table wrappers, and max-width: 100% images.
+ * - Mobile Reflow ("Khớp màn hình"): 100% viewport text reflow with direct font-size zoom (80%..220%),
+ *   two-finger pinch-to-zoom, and smooth horizontal left/right swipeable tables (.table-wrap)
+ *   so multi-column tables stay fully readable and never squish columns.
  * - Built-in keyword search (yellow highlight + prev/next jump) and Heading 1..3 anchor jump.
  */
 object DocxPcHtmlRenderer {
@@ -24,7 +20,6 @@ object DocxPcHtmlRenderer {
     doc: DocxPcDocument,
     isDarkTheme: Boolean = false,
   ): String {
-    val ps = doc.pageSetup
     val headerHtml = if (doc.headers.isNotEmpty()) {
       """<header class="doc-header">${renderBlocks(doc.headers, isHeaderOrFooter = true)}</header>"""
     } else ""
@@ -33,9 +28,11 @@ object DocxPcHtmlRenderer {
       """<footer class="doc-footer">${renderBlocks(doc.footers, isHeaderOrFooter = true)}</footer>"""
     } else ""
 
-    val printCanvasBg = if (isDarkTheme) "#1E293B" else "#E2E8F0"
     val reflowBg = if (isDarkTheme) "#0F172A" else "#FFFFFF"
     val reflowText = if (isDarkTheme) "#F1F5F9" else "#111827"
+    val subtleBorder = if (isDarkTheme) "#334155" else "#E2E8F0"
+    val scrollTrackBg = if (isDarkTheme) "#1E293B" else "#F1F5F9"
+    val scrollThumbBg = if (isDarkTheme) "#64748B" else "#94A3B8"
 
     return """<!DOCTYPE html>
 <html lang="vi">
@@ -51,108 +48,48 @@ object DocxPcHtmlRenderer {
     height: 100%;
     overflow: hidden;
     font-family: 'Times New Roman', 'Noto Serif', Georgia, serif;
-    color: #111827;
-    background: $printCanvasBg;
+    color: $reflowText;
+    background: $reflowBg;
   }
   #doc-scroller {
     width: 100%;
     height: 100%;
-    overflow: auto;
-    -webkit-overflow-scrolling: touch;
-    padding: 8px 0 28px 0;
-    background: $printCanvasBg;
-  }
-
-  /* ===== MODE 1: PRINT LAYOUT (TRANG IN PC) ===== */
-  body.mode-print #zoom-stage {
-    position: relative;
-    overflow: visible;
-  }
-  body.mode-print #page-paper {
-    position: absolute;
-    top: 0;
-    left: 0;
-    width: ${ps.pageWidthPx}px;
-    min-height: ${ps.pageHeightPx}px;
-    padding: ${ps.marginTopPx}px ${ps.marginRightPx}px ${ps.marginBottomPx}px ${ps.marginLeftPx}px;
-    background: #FFFFFF;
-    color: #111827;
-    box-shadow: 0 4px 18px rgba(15, 23, 42, 0.22);
-    border-radius: 2px;
-    transform-origin: 0 0;
-  }
-
-  /* ===== MODE 2: MOBILE REFLOW (KHỚP MÀN HÌNH) ===== */
-  body.mode-reflow {
-    background: $reflowBg;
-  }
-  body.mode-reflow #doc-scroller {
-    background: $reflowBg;
-    padding: 0;
     overflow-x: hidden;
     overflow-y: auto;
-  }
-  body.mode-reflow #zoom-stage {
-    width: 100% !important;
-    height: auto !important;
-    margin: 0 !important;
-    position: static !important;
-  }
-  body.mode-reflow #page-paper {
-    position: static !important;
-    transform: none !important;
-    width: 100% !important;
-    min-height: 100% !important;
-    padding: 16px 16px 40px 16px !important;
-    background: $reflowBg !important;
-    color: $reflowText !important;
-    box-shadow: none !important;
-    border-radius: 0 !important;
-    overflow-wrap: anywhere;
-    word-break: break-word;
-  }
-  body.mode-reflow #page-paper p,
-  body.mode-reflow #page-paper li,
-  body.mode-reflow #page-paper span {
-    overflow-wrap: anywhere;
-    word-break: break-word;
-  }
-  body.mode-reflow .doc-p {
-    margin-left: 0 !important;
-    margin-right: 0 !important;
-  }
-  body.mode-reflow .table-wrap {
-    width: 100%;
-    overflow-x: auto;
     -webkit-overflow-scrolling: touch;
-    margin: 10px 0;
+    background: $reflowBg;
   }
-  body.mode-reflow img.doc-img {
-    max-width: 100% !important;
-    height: auto !important;
+  #page-paper {
+    width: 100%;
+    min-height: 100%;
+    padding: 16px 14px 44px 14px;
+    background: $reflowBg;
+    color: $reflowText;
+    overflow-wrap: break-word;
+    word-break: break-word;
   }
 
   /* ===== DOCUMENT TYPOGRAPHY & BLOCKS ===== */
   .doc-header {
     padding-bottom: 10px;
     margin-bottom: 14px;
-    border-bottom: 1px solid #E2E8F0;
-    opacity: 0.82;
+    border-bottom: 1px solid $subtleBorder;
+    opacity: 0.85;
     font-size: 0.88em;
   }
   .doc-footer {
     padding-top: 10px;
     margin-top: 24px;
-    border-top: 1px solid #E2E8F0;
-    opacity: 0.82;
+    border-top: 1px solid $subtleBorder;
+    opacity: 0.85;
     font-size: 0.88em;
   }
   .doc-p {
     margin: 0;
     padding: 0;
     min-height: 1em;
-    overflow-wrap: break-word;
-    word-wrap: break-word;
+    overflow-wrap: anywhere;
+    word-break: break-word;
   }
   .doc-p.is-list {
     display: flex;
@@ -170,33 +107,66 @@ object DocxPcHtmlRenderer {
   }
   .doc-tab {
     display: inline-block;
-    width: 32px;
+    width: 28px;
   }
   .page-break-rule {
     border: none;
     border-top: 1px dashed #94A3B8;
     margin: 18px 0;
   }
+
+  /* ===== HORIZONTALLY SWIPEABLE TABLES ===== */
   .table-wrap {
     width: 100%;
-    margin: 8px 0;
+    max-width: 100%;
+    overflow-x: auto;
+    overflow-y: hidden;
+    -webkit-overflow-scrolling: touch;
+    touch-action: pan-x pan-y;
+    margin: 12px 0;
+    padding-bottom: 4px;
+  }
+  .table-wrap::-webkit-scrollbar {
+    height: 6px;
+  }
+  .table-wrap::-webkit-scrollbar-track {
+    background: $scrollTrackBg;
+    border-radius: 3px;
+  }
+  .table-wrap::-webkit-scrollbar-thumb {
+    background: $scrollThumbBg;
+    border-radius: 3px;
   }
   table.doc-tbl {
     border-collapse: collapse;
-    table-layout: fixed;
-    max-width: 100%;
+    table-layout: auto;
+    width: max-content;
+    min-width: 100%;
+    max-width: none;
   }
   table.doc-tbl td {
     overflow-wrap: break-word;
-    word-wrap: break-word;
+    word-break: normal;
+    vertical-align: top;
+  }
+  table.doc-tbl td .doc-p {
+    overflow-wrap: break-word;
+    word-break: normal;
   }
   table.doc-tbl td .doc-p:last-child {
     margin-bottom: 0 !important;
   }
+  table.doc-tbl.tbl-wide td {
+    min-width: 96px;
+  }
+  table.doc-tbl.tbl-many-cols td {
+    min-width: 112px;
+  }
+
   img.doc-img {
     display: inline-block;
-    max-width: 100%;
-    height: auto;
+    max-width: 100% !important;
+    height: auto !important;
     vertical-align: middle;
   }
 
@@ -214,105 +184,46 @@ object DocxPcHtmlRenderer {
   }
 </style>
 </head>
-<body class="mode-print">
+<body class="mode-reflow">
 <div id="doc-scroller">
-  <div id="zoom-stage">
-    <article id="page-paper">
-      $headerHtml
-      <main id="doc-body">$bodyHtml</main>
-      $footerHtml
-    </article>
-  </div>
+  <article id="page-paper">
+    $headerHtml
+    <main id="doc-body">$bodyHtml</main>
+    $footerHtml
+  </article>
 </div>
 <script>
 (function() {
-  var PAGE_W = ${ps.pageWidthPx};
-  var PAGE_MIN_H = ${ps.pageHeightPx};
   var scroller = document.getElementById('doc-scroller');
-  var stage = document.getElementById('zoom-stage');
   var paper = document.getElementById('page-paper');
   var docBody = document.getElementById('doc-body');
 
-  var currentMode = 'print'; // 'print' | 'reflow'
-  var fitScale = 1.0;
-  var printZoomFactor = 1.0; // 0.5 .. 3.0 (50% .. 300% relative to fitScale)
-  var reflowFontPct = 100;   // 80 .. 220 (%)
+  var reflowFontPct = 100; // 80 .. 220 (%)
 
   function notifyZoom() {
     if (window.AndroidBridge && window.AndroidBridge.onZoomChanged) {
-      var pct = currentMode === 'print' ? Math.round(printZoomFactor * 100) : Math.round(reflowFontPct);
-      window.AndroidBridge.onZoomChanged(pct, currentMode);
+      window.AndroidBridge.onZoomChanged(Math.round(reflowFontPct));
     }
   }
 
-  function applyPrintLayout() {
-    var vw = scroller.clientWidth || window.innerWidth || 360;
-    fitScale = Math.max(0.25, (vw - 16) / PAGE_W);
-    var scale = fitScale * printZoomFactor;
-    var naturalH = Math.max(PAGE_MIN_H, paper.scrollHeight || PAGE_MIN_H);
-    var scaledW = Math.round(PAGE_W * scale);
-    var scaledH = Math.round(naturalH * scale);
-
-    stage.style.width = scaledW + 'px';
-    stage.style.height = scaledH + 'px';
-    // Anti-clipping rule: center when <= viewportWidth, anchor at left edge (margin: 0) when zoomed wider
-    stage.style.margin = scaledW <= vw ? '0 auto' : '0';
-    paper.style.fontSize = '';
-    paper.style.transform = 'scale(' + scale.toFixed(5) + ')';
-    notifyZoom();
-  }
-
   function applyReflowLayout() {
-    stage.style.width = '100%';
-    stage.style.height = 'auto';
-    stage.style.margin = '0';
-    paper.style.transform = 'none';
     paper.style.fontSize = reflowFontPct + '%';
     notifyZoom();
   }
 
-  function applyCurrentLayout() {
-    if (currentMode === 'print') {
-      document.body.className = 'mode-print';
-      applyPrintLayout();
-    } else {
-      document.body.className = 'mode-reflow';
-      applyReflowLayout();
-    }
-  }
-
-  window.setViewMode = function(mode) {
-    currentMode = mode === 'reflow' ? 'reflow' : 'print';
-    applyCurrentLayout();
-    scroller.scrollLeft = 0;
-  };
-
   window.zoomIn = function() {
-    if (currentMode === 'print') {
-      printZoomFactor = Math.min(3.0, Math.round((printZoomFactor + 0.2) * 100) / 100);
-    } else {
-      reflowFontPct = Math.min(220, reflowFontPct + 15);
-    }
-    applyCurrentLayout();
+    reflowFontPct = Math.min(220, reflowFontPct + 15);
+    applyReflowLayout();
   };
 
   window.zoomOut = function() {
-    if (currentMode === 'print') {
-      printZoomFactor = Math.max(0.5, Math.round((printZoomFactor - 0.2) * 100) / 100);
-    } else {
-      reflowFontPct = Math.max(80, reflowFontPct - 15);
-    }
-    applyCurrentLayout();
+    reflowFontPct = Math.max(80, reflowFontPct - 15);
+    applyReflowLayout();
   };
 
   window.resetZoom = function() {
-    if (currentMode === 'print') {
-      printZoomFactor = 1.0;
-    } else {
-      reflowFontPct = 100;
-    }
-    applyCurrentLayout();
-    scroller.scrollLeft = 0;
+    reflowFontPct = 100;
+    applyReflowLayout();
   };
 
   window.scrollToHeading = function(anchorId) {
@@ -325,9 +236,8 @@ object DocxPcHtmlRenderer {
     }
   };
 
-  // Smooth two-finger pinch-to-zoom for BOTH Print Layout and Reflow Mode
+  // Smooth two-finger pinch-to-zoom on text size while preserving 1-finger horizontal table swipe
   var pinchStartDist = 0;
-  var pinchStartPrintFactor = 1.0;
   var pinchStartReflowPct = 100;
 
   function touchDist(t1, t2) {
@@ -339,7 +249,6 @@ object DocxPcHtmlRenderer {
   scroller.addEventListener('touchstart', function(e) {
     if (e.touches.length === 2) {
       pinchStartDist = touchDist(e.touches[0], e.touches[1]);
-      pinchStartPrintFactor = printZoomFactor;
       pinchStartReflowPct = reflowFontPct;
     }
   }, { passive: true });
@@ -348,12 +257,8 @@ object DocxPcHtmlRenderer {
     if (e.touches.length === 2 && pinchStartDist > 12) {
       e.preventDefault();
       var ratio = touchDist(e.touches[0], e.touches[1]) / pinchStartDist;
-      if (currentMode === 'print') {
-        printZoomFactor = Math.min(3.0, Math.max(0.5, pinchStartPrintFactor * ratio));
-      } else {
-        reflowFontPct = Math.min(220, Math.max(80, Math.round(pinchStartReflowPct * ratio)));
-      }
-      applyCurrentLayout();
+      reflowFontPct = Math.min(220, Math.max(80, Math.round(pinchStartReflowPct * ratio)));
+      applyReflowLayout();
     }
   }, { passive: false });
 
@@ -447,15 +352,8 @@ object DocxPcHtmlRenderer {
     if (searchMarks.length > 0) focusSearchHit(searchIdx - 1);
   };
 
-  if (typeof ResizeObserver !== 'undefined') {
-    new ResizeObserver(function() {
-      if (currentMode === 'print') applyPrintLayout();
-    }).observe(scroller);
-  }
-  window.addEventListener('resize', applyCurrentLayout);
-  window.addEventListener('orientationchange', function() { setTimeout(applyCurrentLayout, 80); });
-  window.addEventListener('load', applyCurrentLayout);
-  applyCurrentLayout();
+  window.addEventListener('load', applyReflowLayout);
+  applyReflowLayout();
 })();
 </script>
 </body>
@@ -481,10 +379,9 @@ object DocxPcHtmlRenderer {
     style.append("margin-top:").append(p.spaceBeforePx).append("px;")
     style.append("margin-bottom:").append(p.spaceAfterPx).append("px;")
     style.append("line-height:").append(String.format(Locale.US, "%.2f", p.lineHeightMultiple)).append(';')
-    if (p.indentLeftPx > 0) style.append("margin-left:").append(p.indentLeftPx).append("px;")
-    if (p.indentRightPx > 0) style.append("margin-right:").append(p.indentRightPx).append("px;")
     if (p.listMarker == null && p.firstLineIndentPx != 0) {
-      style.append("text-indent:").append(p.firstLineIndentPx).append("px;")
+      val clampedIndent = p.firstLineIndentPx.coerceIn(-24, 36)
+      style.append("text-indent:").append(clampedIndent).append("px;")
     }
     p.shadingHex?.let { hex ->
       style.append("background-color:").append(safeColor(hex, "#FFFFFF")).append(";padding:2px 4px;")
@@ -535,8 +432,8 @@ object DocxPcHtmlRenderer {
     val css = StringBuilder()
     val fontStack = resolveVietnameseFontStack(run.fontFamily)
     css.append("font-family:").append(fontStack).append(';')
-    // Use em scaling relative to 12pt base so Mobile Reflow font-size zoom scales everything proportionally!
-    val emScale = (run.fontSizePt / 12f).coerceIn(0.6f, 4.5f)
+    // Scale relative to 12pt base so Reflow font-size zoom scales all runs proportionally
+    val emScale = (run.fontSizePt / 12f).coerceIn(0.65f, 4.5f)
     val basePx = (run.fontSizePt * 1.333f).roundToInt()
     if (isHeaderOrFooter) {
       css.append("font-size:").append(String.format(Locale.US, "%.3fem", emScale * 0.9f)).append(';')
@@ -568,22 +465,21 @@ object DocxPcHtmlRenderer {
   }
 
   private fun renderTable(tbl: DocxTableBlock): String {
+    val maxCols = maxOf(
+      tbl.colWidthsPercent.size,
+      tbl.rows.maxOfOrNull { r -> r.cells.sumOf { it.colSpan } } ?: 1,
+    )
+    // Preserve readable column widths so wide data tables expand naturally and swipe smoothly left/right
+    val tableExtraClass = when {
+      maxCols >= 5 -> " tbl-many-cols"
+      maxCols >= 3 -> " tbl-wide"
+      else -> ""
+    }
     val marginCss = when (tbl.alignment) {
       "center" -> "margin-left:auto;margin-right:auto;"
       "right" -> "margin-left:auto;margin-right:0;"
       else -> "margin-left:0;margin-right:auto;"
     }
-    val widthStr = String.format(Locale.US, "%.2f%%", tbl.widthPercent.coerceIn(20f, 100f))
-
-    val colGroup = if (tbl.colWidthsPercent.isNotEmpty()) {
-      buildString {
-        append("<colgroup>")
-        for (pct in tbl.colWidthsPercent) {
-          append("""<col style="width:${String.format(Locale.US, "%.2f%%", pct)};"/>""")
-        }
-        append("</colgroup>")
-      }
-    } else ""
 
     val rowsHtml = buildString {
       val rowCount = tbl.rows.size
@@ -595,18 +491,14 @@ object DocxPcHtmlRenderer {
           val tdStyle = StringBuilder()
           tdStyle.append("vertical-align:").append(cell.vAlign).append(';')
           tdStyle.append("padding:")
-            .append(tbl.cellPaddingTopPx).append("px ")
-            .append(tbl.cellPaddingRightPx).append("px ")
-            .append(tbl.cellPaddingBottomPx).append("px ")
-            .append(tbl.cellPaddingLeftPx).append("px;")
-          if (tbl.colWidthsPercent.isEmpty() && cell.widthPercent != null) {
-            tdStyle.append("width:").append(String.format(Locale.US, "%.2f%%", cell.widthPercent)).append(';')
-          }
+            .append(tbl.cellPaddingTopPx.coerceAtLeast(5)).append("px ")
+            .append(tbl.cellPaddingRightPx.coerceAtLeast(7)).append("px ")
+            .append(tbl.cellPaddingBottomPx.coerceAtLeast(5)).append("px ")
+            .append(tbl.cellPaddingLeftPx.coerceAtLeast(7)).append("px;")
           cell.shadingHex?.let { hex ->
             tdStyle.append("background-color:").append(safeColor(hex, "#FFFFFF")).append(';')
           }
 
-          // Resolve effective borders per edge: explicit cell border (including none/nil!) overrides table border
           val effTop = resolveCellBorder(
             cellEdge = cell.borders.top,
             tableEdge = if (rIdx == 0) tbl.tableBorders.top else tbl.tableBorders.insideH,
@@ -640,12 +532,11 @@ object DocxPcHtmlRenderer {
       }
     }
 
-    return """<div class="table-wrap"><table id="${escapeAttr(tbl.id)}" class="doc-tbl" style="width:$widthStr;$marginCss">$colGroup<tbody>$rowsHtml</tbody></table></div>"""
+    return """<div class="table-wrap"><table id="${escapeAttr(tbl.id)}" class="doc-tbl$tableExtraClass" style="$marginCss"><tbody>$rowsHtml</tbody></table></div>"""
   }
 
   private fun resolveCellBorder(cellEdge: DocxBorderEdge?, tableEdge: DocxBorderEdge?): DocxBorderEdge? {
     if (cellEdge != null) {
-      // Explicit cell val="none" or "nil" clears the table border!
       return if (cellEdge.isNone) null else cellEdge
     }
     return tableEdge?.takeIf { !it.isNone }

@@ -26,7 +26,6 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.Description
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
@@ -37,6 +36,7 @@ import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
@@ -73,12 +73,13 @@ import com.example.data.model.DocumentSource
 import com.example.data.model.OfficeDocument
 import com.example.data.util.DocxHeadingTocItem
 import com.example.data.util.DocxPcDocument
+import com.example.data.util.DocxTableBlock
 import com.example.ui.theme.DocBlue
 
 /**
- * PC-Layout & Mobile-Reflow Word (.docx) Viewer Screen:
- * - Instant toggle between "Trang in PC" (Print Layout default, autofit + anti-clipping zoom 50%..300%)
- *   and "Khớp màn hình" (Mobile Reflow 100% viewport text wrap + direct font-size zoom 80%..220%).
+ * Mobile-Reflow ("Khớp màn hình") Word (.docx) Viewer Screen:
+ * - Automatic viewport text reflow with direct font-size zoom (80%..220%) & pinch-to-zoom.
+ * - Full horizontal left/right swiping on data tables so multi-column tables are never clipped or squished.
  * - Collapsible keyword Search bar (yellow highlight + Prev/Next jump).
  * - Quick Table of Contents (TOC) bottom sheet extracted from Heading 1..3 styles.
  * - One-tap "Làm mới" for Google Docs / Word Drive files and Paste Link dialog trigger.
@@ -96,8 +97,8 @@ fun DocxPcViewerScreen(
   onShare: (OfficeDocument) -> Unit,
 ) {
   val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
+  val hasTables = remember(pcDocument) { pcDocument.blocks.any { it is DocxTableBlock } }
 
-  var viewMode by rememberSaveable(pcDocument.title) { mutableStateOf("print") } // "print" | "reflow"
   var zoomPercent by remember(pcDocument.title) { mutableIntStateOf(100) }
   var zoomInSignal by remember { mutableIntStateOf(0) }
   var zoomOutSignal by remember { mutableIntStateOf(0) }
@@ -148,11 +149,7 @@ fun DocxPcViewerScreen(
               overflow = TextOverflow.Ellipsis,
             )
             Text(
-              text = if (viewMode == "print") {
-                "Trang in PC • ${pcDocument.pageSetup.paperLabel}"
-              } else {
-                "Khớp màn hình • Cỡ chữ ${zoomPercent}%"
-              },
+              text = "Khớp màn hình • Cỡ chữ ${zoomPercent}%",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               maxLines = 1,
@@ -380,11 +377,10 @@ fun DocxPcViewerScreen(
 
       HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-      // Main 100% Offline Word PC / Reflow WebView Stage
+      // Main 100% Offline Word Reflow WebView Stage
       DocxPcWebViewStage(
         doc = pcDocument,
         isDarkTheme = isDarkTheme,
-        viewMode = viewMode,
         zoomInSignal = zoomInSignal,
         zoomOutSignal = zoomOutSignal,
         resetZoomSignal = resetZoomSignal,
@@ -395,11 +391,8 @@ fun DocxPcViewerScreen(
         modifier = Modifier
           .weight(1f)
           .fillMaxWidth(),
-        onZoomChanged = { pct, mode ->
+        onZoomChanged = { pct ->
           zoomPercent = pct
-          if (mode == "print" || mode == "reflow") {
-            viewMode = mode
-          }
         },
         onSearchStatus = { cur, tot ->
           searchCurrentMatch = cur
@@ -409,7 +402,7 @@ fun DocxPcViewerScreen(
 
       HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-      // Bottom Control Bar: Dual Mode Toggle ("Trang in PC" vs "Khớp màn hình") + Zoom (- / Khớp / +)
+      // Bottom Control Bar: Reflow / Table Swipe Hint + Font Size Zoom (- / 100% / +)
       Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         modifier = Modifier
@@ -419,33 +412,39 @@ fun DocxPcViewerScreen(
         Row(
           modifier = Modifier
             .fillMaxWidth()
-            .padding(horizontal = 10.dp, vertical = 8.dp),
+            .padding(horizontal = 12.dp, vertical = 8.dp),
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.SpaceBetween,
         ) {
-          // Segmented Mode Toggle
           Surface(
             shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+            color = DocBlue.copy(alpha = 0.10f),
+            border = BorderStroke(1.dp, DocBlue.copy(alpha = 0.24f)),
+            modifier = Modifier.weight(1f, fill = false),
           ) {
-            Row(modifier = Modifier.padding(2.dp)) {
-              ModePillButton(
-                label = "Trang in PC",
-                icon = Icons.Rounded.Description,
-                selected = viewMode == "print",
-                tag = "docx_pc_mode_print",
-                onClick = { viewMode = "print" },
+            Row(
+              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(6.dp),
+            ) {
+              Icon(
+                imageVector = if (hasTables) Icons.Rounded.SwapHoriz else Icons.Rounded.Smartphone,
+                contentDescription = null,
+                tint = DocBlue,
+                modifier = Modifier.size(16.dp),
               )
-              ModePillButton(
-                label = "Khớp màn hình",
-                icon = Icons.Rounded.Smartphone,
-                selected = viewMode == "reflow",
-                tag = "docx_pc_mode_reflow",
-                onClick = { viewMode = "reflow" },
+              Text(
+                text = if (hasTables) "Khớp màn hình • Vuốt ngang xem bảng" else "Khớp màn hình",
+                style = MaterialTheme.typography.labelSmall,
+                fontWeight = FontWeight.SemiBold,
+                color = DocBlue,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
               )
             }
           }
+
+          Spacer(modifier = Modifier.width(8.dp))
 
           // Zoom Controls (- / Khớp % / +)
           Surface(
@@ -589,44 +588,6 @@ fun DocxPcViewerScreen(
         }
         Spacer(modifier = Modifier.height(10.dp))
       }
-    }
-  }
-}
-
-@Composable
-private fun ModePillButton(
-  label: String,
-  icon: androidx.compose.ui.graphics.vector.ImageVector,
-  selected: Boolean,
-  tag: String,
-  onClick: () -> Unit,
-) {
-  Surface(
-    shape = RoundedCornerShape(10.dp),
-    color = if (selected) DocBlue else Color.Transparent,
-    modifier = Modifier
-      .clip(RoundedCornerShape(10.dp))
-      .clickable(onClick = onClick)
-      .testTag(tag),
-  ) {
-    Row(
-      modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-      verticalAlignment = Alignment.CenterVertically,
-      horizontalArrangement = Arrangement.spacedBy(4.dp),
-    ) {
-      Icon(
-        imageVector = icon,
-        contentDescription = null,
-        tint = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-        modifier = Modifier.size(15.dp),
-      )
-      Text(
-        text = label,
-        style = MaterialTheme.typography.labelSmall,
-        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-        color = if (selected) Color.White else MaterialTheme.colorScheme.onSurfaceVariant,
-        maxLines = 1,
-      )
     }
   }
 }
