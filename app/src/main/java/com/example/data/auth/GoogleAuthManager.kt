@@ -1,5 +1,6 @@
 package com.example.data.auth
 
+import android.accounts.Account
 import android.app.Activity
 import android.app.PendingIntent
 import android.content.Context
@@ -21,6 +22,8 @@ import androidx.credentials.exceptions.NoCredentialException
 import com.example.BuildConfig
 import com.example.R
 import com.example.data.model.GoogleAccountInfo
+import com.google.android.gms.auth.GoogleAuthUtil
+import com.google.android.gms.auth.UserRecoverableAuthException
 import com.google.android.gms.auth.api.identity.AuthorizationRequest
 import com.google.android.gms.auth.api.identity.Identity
 import com.google.android.gms.common.ConnectionResult
@@ -33,9 +36,11 @@ import com.google.android.libraries.identity.googleid.GetSignInWithGoogleOption
 import com.google.android.libraries.identity.googleid.GoogleIdTokenCredential
 import com.google.android.libraries.identity.googleid.GoogleIdTokenParsingException
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import java.io.IOException
 import java.security.MessageDigest
 import java.security.SecureRandom
 import kotlin.coroutines.resume
@@ -58,15 +63,32 @@ sealed interface DriveAuthOutcome {
   data class Error(val message: String, val statusCode: Int? = null) : DriveAuthOutcome
 }
 
+/**
+ * Persistent Google Sign-In & Read-Only Drive Token Manager:
+ * - Persists signed-in session state in SharedPreferences ("google_auth_prefs"):
+ *   is_signed_in, user_email, user_display_name, user_photo_url, has_drive_access.
+ *   (Raw OAuth access tokens are kept in memory / GoogleAuthUtil only — never written to disk.)
+ * - Restores signed-in state instantly on launch without prompting to log in again.
+ * - Preserves session state when device is offline (IOException / UnknownHostException).
+ * - Requests ONLY strictly read-only Drive scope: https://www.googleapis.com/auth/drive.readonly.
+ * - Silently refreshes expired 60-minute access tokens on Dispatchers.IO via GoogleAuthUtil.getToken()
+ *   and GoogleAuthUtil.clearToken() on HTTP 401 Unauthorized.
+ * - Only clears session when the user explicitly confirms Sign Out or Switch Account.
+ */
 class GoogleAuthManager(private val appContext: Context) {
   companion object {
     private const val TAG = "GoogleAuthManager"
+    const val PREFS_NAME = "google_auth_prefs"
+    const val KEY_IS_SIGNED_IN = "is_signed_in"
+    const val KEY_USER_EMAIL = "user_email"
+    const val KEY_USER_DISPLAY_NAME = "user_display_name"
+    const val KEY_USER_PHOTO_URL = "user_photo_url"
+    const val KEY_HAS_DRIVE_ACCESS = "has_drive_access"
+
     const val SCOPE_OPENID = "openid"
     const val SCOPE_DRIVE_READONLY = "https://www.googleapis.com/auth/drive.readonly"
-    const val SCOPE_DRIVE_FILE = "https://www.googleapis.com/auth/drive.file"
-    const val SCOPE_SPREADSHEETS = "https://www.googleapis.com/auth/spreadsheets"
-    const val SCOPE_PROFILE = "https://www.googleapis.com/auth/userinfo.profile"
-    const val SCOPE_EMAIL = "https://www.googleapis.com/auth/userinfo.email"
+    const val OAUTH2_DRIVE_READONLY_SCOPE = "oauth2:$SCOPE_DRIVE_READONLY"
+    private const val TOKEN_PROACTIVE_REFRESH_MS = 50L * 60L * 1000L // Refresh proactively before 60-min expiry
     private const val REGISTERED_DEBUG_SHA1 = "13:9A:35:F0:CD:1B:6F:50:87:9E:00:B9:B9:87:28:20:ED:54:FD:5B"
     private const val MIN_INTERACTIVE_UI_MS = 300L
 
@@ -93,24 +115,187 @@ class GoogleAuthManager(private val appContext: Context) {
     }
   }
 
+  private val authPrefs by lazy {
+    appContext.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+  }
   private val credentialManager = CredentialManager.create(appContext)
 
   @Volatile
   private var inMemoryAccessToken: String? = null
 
+  @Volatile
+  private var tokenAcquiredElapsedMs: Long = 0L
+
+  @Volatile
+  private var lastRecoverableAuthIntent: Intent? = null
+
   fun getCachedAccessToken(): String? = inMemoryAccessToken
 
   fun clearCachedAccessToken() {
     inMemoryAccessToken = null
+    tokenAcquiredElapsedMs = 0L
+  }
+
+  fun consumeLastRecoverableAuthIntent(): Intent? {
+    val intent = lastRecoverableAuthIntent
+    lastRecoverableAuthIntent = null
+    return intent
+  }
+
+  /**
+   * Synchronously restores the permanently persisted Google sign-in session from
+   * SharedPreferences ("google_auth_prefs"), falling back to GoogleSignIn.getLastSignedInAccount().
+   * Works 100% offline without ever clearing the session when there is no network.
+   */
+  @Suppress("DEPRECATION")
+  fun getPersistedAccount(): GoogleAccountInfo? {
+    val isSignedIn = authPrefs.getBoolean(KEY_IS_SIGNED_IN, false)
+    val savedEmail = authPrefs.getString(KEY_USER_EMAIL, null)?.trim().orEmpty()
+    if (isSignedIn && savedEmail.isNotBlank()) {
+      val savedName = authPrefs.getString(KEY_USER_DISPLAY_NAME, null)?.trim().orEmpty().ifBlank { savedEmail }
+      val savedPhoto = authPrefs.getString(KEY_USER_PHOTO_URL, null)?.takeIf { it.isNotBlank() }
+      val hasDrive = authPrefs.getBoolean(KEY_HAS_DRIVE_ACCESS, false)
+      return GoogleAccountInfo(
+        email = savedEmail,
+        displayName = savedName,
+        photoUrl = savedPhoto,
+        hasDriveAccess = hasDrive,
+      )
+    }
+
+    // Fallback check against Play Services last signed-in account (e.g. migrating existing users)
+    val lastGms = runCatching {
+      com.google.android.gms.auth.api.signin.GoogleSignIn.getLastSignedInAccount(appContext)
+    }.getOrNull()
+    val gmsEmail = lastGms?.email?.trim().orEmpty()
+    if (gmsEmail.isNotBlank()) {
+      val info = GoogleAccountInfo(
+        email = gmsEmail,
+        displayName = lastGms?.displayName?.trim()?.takeIf { it.isNotBlank() } ?: gmsEmail,
+        photoUrl = lastGms?.photoUrl?.toString(),
+        hasDriveAccess = false,
+      )
+      savePersistedAccount(info)
+      return info
+    }
+    return null
+  }
+
+  fun savePersistedAccount(account: GoogleAccountInfo) {
+    val cleanEmail = account.email.trim()
+    if (cleanEmail.isBlank()) return
+    authPrefs.edit()
+      .putBoolean(KEY_IS_SIGNED_IN, true)
+      .putString(KEY_USER_EMAIL, cleanEmail)
+      .putString(KEY_USER_DISPLAY_NAME, account.displayName.trim().ifBlank { cleanEmail })
+      .putString(KEY_USER_PHOTO_URL, account.photoUrl)
+      .putBoolean(KEY_HAS_DRIVE_ACCESS, account.hasDriveAccess)
+      .apply()
+  }
+
+  fun markPersistedDriveAccess(granted: Boolean) {
+    if (!authPrefs.getBoolean(KEY_IS_SIGNED_IN, false)) return
+    authPrefs.edit().putBoolean(KEY_HAS_DRIVE_ACCESS, granted).apply()
+  }
+
+  private fun clearPersistedAccount() {
+    authPrefs.edit()
+      .remove(KEY_IS_SIGNED_IN)
+      .remove(KEY_USER_EMAIL)
+      .remove(KEY_USER_DISPLAY_NAME)
+      .remove(KEY_USER_PHOTO_URL)
+      .remove(KEY_HAS_DRIVE_ACCESS)
+      .apply()
+  }
+
+  /**
+   * Silent background OAuth2 Access Token retrieval & refresh (Dispatchers.IO).
+   * - Scope is strictly read-only: oauth2:https://www.googleapis.com/auth/drive.readonly.
+   * - On [forceRefresh] (e.g. after HTTP 401 Unauthorized): calls GoogleAuthUtil.clearToken()
+   *   on the expired token and silently acquires a fresh token with zero UI disruption.
+   * - On network error (IOException / UnknownHostException): returns null and NEVER logs the user out.
+   * - Only records [lastRecoverableAuthIntent] if UserRecoverableAuthException occurs (user revoked access).
+   */
+  suspend fun getValidDriveAccessToken(
+    forceRefresh: Boolean = false,
+    emailOverride: String? = null,
+  ): String? = withContext(Dispatchers.IO) {
+    val now = SystemClock.elapsedRealtime()
+    val cached = inMemoryAccessToken
+    if (!forceRefresh && !cached.isNullOrBlank() && (now - tokenAcquiredElapsedMs) < TOKEN_PROACTIVE_REFRESH_MS) {
+      return@withContext cached
+    }
+
+    if (forceRefresh && !cached.isNullOrBlank()) {
+      runCatching { GoogleAuthUtil.clearToken(appContext, cached) }
+        .onFailure { Log.w(TAG, "clearToken warning during forceRefresh", it) }
+      inMemoryAccessToken = null
+      tokenAcquiredElapsedMs = 0L
+    }
+
+    val email = emailOverride?.trim()?.takeIf { it.isNotBlank() }
+      ?: getPersistedAccount()?.email?.trim()?.takeIf { it.isNotBlank() }
+      ?: return@withContext null
+
+    try {
+      val account = Account(email, "com.google")
+      val freshToken = GoogleAuthUtil.getToken(appContext, account, OAUTH2_DRIVE_READONLY_SCOPE)
+      if (!freshToken.isNullOrBlank()) {
+        inMemoryAccessToken = freshToken
+        tokenAcquiredElapsedMs = SystemClock.elapsedRealtime()
+        lastRecoverableAuthIntent = null
+        markPersistedDriveAccess(true)
+        return@withContext freshToken
+      }
+      null
+    } catch (e: UserRecoverableAuthException) {
+      Log.w(TAG, "Drive read-only consent requires user recovery", e)
+      lastRecoverableAuthIntent = e.intent
+      null
+    } catch (e: IOException) {
+      // Offline / transient network failure: NEVER clear persisted login session!
+      Log.w(TAG, "Offline while refreshing Drive token; keeping persisted login session", e)
+      null
+    } catch (e: Exception) {
+      Log.w(TAG, "Silent GoogleAuthUtil.getToken fallback: ${e.javaClass.simpleName}", e)
+      null
+    }
+  }
+
+  /**
+   * Attempts silent read-only Drive token acquisition using GoogleAuthUtil first,
+   * then Play Services AuthorizationClient (strictly drive.readonly) if an Activity is available.
+   */
+  suspend fun trySilentDriveToken(activity: Activity? = null, forceRefresh: Boolean = false): String? {
+    val fromAuthUtil = getValidDriveAccessToken(forceRefresh = forceRefresh)
+    if (!fromAuthUtil.isNullOrBlank()) return fromAuthUtil
+    if (lastRecoverableAuthIntent != null) return null
+
+    if (activity != null) {
+      when (val outcome = authorizeDriveScopes(activity)) {
+        is DriveAuthOutcome.Authorized -> return outcome.accessToken
+        is DriveAuthOutcome.NeedsResolution,
+        is DriveAuthOutcome.Error -> Unit
+      }
+    }
+    return null
   }
 
   suspend fun trySilentAutoSignIn(activity: Activity): SignInOutcome? {
+    // 1. Always restore permanently persisted session immediately (works even when offline!)
+    getPersistedAccount()?.let { persisted ->
+      return SignInOutcome.Success(persisted)
+    }
+
     val gmsStatus = GoogleApiAvailability.getInstance().isGooglePlayServicesAvailable(activity)
     if (gmsStatus != ConnectionResult.SUCCESS) {
       return null
     }
 
-    findLastSignedInDeviceAccount(activity)?.let { return it }
+    findLastSignedInDeviceAccount(activity)?.let {
+      savePersistedAccount(it.account)
+      return it
+    }
 
     val clientId = resolveWebClientId()
     if (clientId.isNotBlank()) {
@@ -120,6 +305,7 @@ class GoogleAuthManager(private val appContext: Context) {
         mode = CredentialSignInMode.AUTHORIZED_AUTO,
       )
       if (authorizedOption is CredentialStepResult.Success) {
+        savePersistedAccount(authorizedOption.outcome.account)
         return authorizedOption.outcome
       }
     }
@@ -135,14 +321,9 @@ class GoogleAuthManager(private val appContext: Context) {
       )
     }
 
-    // Step 0: Reuse already signed-in Play Services account for this app if available
-    findLastSignedInDeviceAccount(activity)?.let { return it }
-
     val clientId = resolveWebClientId()
 
-    // Step 1 (Interactive Button Flow): Single-option GetSignInWithGoogleOption via Credential Manager.
-    // Avoid calling GetGoogleIdOption interactively because it can fail on real Android 14+ devices
-    // with multiple accounts, disabled One Tap prompts, or Play Services cooldowns.
+    // Step 1 (Interactive Button Flow): Single-option GetSignInWithGoogleOption via Credential Manager
     if (clientId.isNotBlank()) {
       val tStart = SystemClock.elapsedRealtime()
       val outcome = tryCredentialSignIn(
@@ -152,19 +333,16 @@ class GoogleAuthManager(private val appContext: Context) {
       )
       val elapsedMs = SystemClock.elapsedRealtime() - tStart
       when (outcome) {
-        is CredentialStepResult.Success -> return outcome.outcome
+        is CredentialStepResult.Success -> {
+          savePersistedAccount(outcome.outcome.account)
+          return outcome.outcome
+        }
         is CredentialStepResult.Cancelled -> {
-          Log.w(
-            TAG,
-            "Credential Manager cancelled after ${elapsedMs}ms: ${outcome.errorMessage}",
-          )
+          Log.w(TAG, "Credential Manager cancelled after ${elapsedMs}ms: ${outcome.errorMessage}")
           if (isLikelyUserDismissal(outcome.errorMessage, elapsedMs)) {
             return SignInOutcome.Cancelled
           }
-          Log.w(
-            TAG,
-            "Technical or fast Credential Manager cancellation detected; falling back to Identity AuthorizationClient",
-          )
+          Log.w(TAG, "Technical or fast Credential Manager cancellation detected; falling back to GoogleSignIn picker")
         }
         is CredentialStepResult.Failed -> {
           Log.w(TAG, "Credential Manager fell back due to: ${outcome.message}")
@@ -172,7 +350,7 @@ class GoogleAuthManager(private val appContext: Context) {
       }
     }
 
-    // Step 2 & Step 3: Direct Google Play Services Identity / GoogleSignIn fallback
+    // Step 2: Direct GoogleSignIn account chooser intent
     return signInWithGoogleFallback(activity)
   }
 
@@ -185,19 +363,7 @@ class GoogleAuthManager(private val appContext: Context) {
       )
     }
 
-    findLastSignedInDeviceAccount(activity)?.let { return it }
-
-    // Tier 2: Basic GoogleSignIn intent fallback (email + profile only, avoids triggering
-    // Drive OAuth 403 access_denied consent screen during basic Gmail sign-in).
     return SignInOutcome.LaunchLegacySignIn(buildLegacySignInIntent(activity))
-  }
-
-  suspend fun trySilentDriveToken(activity: Activity): String? {
-    return when (val outcome = authorizeDriveScopes(activity)) {
-      is DriveAuthOutcome.Authorized -> outcome.accessToken
-      is DriveAuthOutcome.NeedsResolution,
-      is DriveAuthOutcome.Error -> null
-    }
   }
 
   private fun resolveWebClientId(): String {
@@ -223,7 +389,7 @@ class GoogleAuthManager(private val appContext: Context) {
         email = email,
         displayName = displayName,
         photoUrl = account.photoUrl?.toString(),
-        hasDriveAccess = false,
+        hasDriveAccess = authPrefs.getBoolean(KEY_HAS_DRIVE_ACCESS, false),
       )
     )
   }
@@ -330,14 +496,14 @@ class GoogleAuthManager(private val appContext: Context) {
           suggestAddGoogleAccount = true,
         )
       } else {
-        SignInOutcome.Success(
-          GoogleAccountInfo(
-            email = email.ifBlank { displayName },
-            displayName = displayName,
-            photoUrl = account.photoUrl?.toString(),
-            hasDriveAccess = false,
-          )
+        val info = GoogleAccountInfo(
+          email = email.ifBlank { displayName },
+          displayName = displayName,
+          photoUrl = account.photoUrl?.toString(),
+          hasDriveAccess = false,
         )
+        savePersistedAccount(info)
+        SignInOutcome.Success(info)
       }
     } catch (e: ApiException) {
       val statusCode = e.statusCode
@@ -373,14 +539,12 @@ class GoogleAuthManager(private val appContext: Context) {
     addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
   }
 
+  /**
+   * Requests STRICTLY read-only Google Drive access (https://www.googleapis.com/auth/drive.readonly ONLY).
+   * Never requests write scopes (drive, drive.file, spreadsheets).
+   */
   suspend fun authorizeDriveScopes(activity: Activity): DriveAuthOutcome {
-    val requestedScopes = listOf(
-      Scope(SCOPE_DRIVE_READONLY),
-      Scope(SCOPE_DRIVE_FILE),
-      Scope(SCOPE_SPREADSHEETS),
-      Scope(SCOPE_PROFILE),
-      Scope(SCOPE_EMAIL),
-    )
+    val requestedScopes = listOf(Scope(SCOPE_DRIVE_READONLY))
 
     val authRequest = AuthorizationRequest.builder()
       .setRequestedScopes(requestedScopes)
@@ -396,15 +560,18 @@ class GoogleAuthManager(private val appContext: Context) {
             if (pendingIntent != null) {
               continuation.resume(DriveAuthOutcome.NeedsResolution(pendingIntent))
             } else {
-              continuation.resume(DriveAuthOutcome.Error("Không thể mở màn hình cấp quyền Google."))
+              continuation.resume(DriveAuthOutcome.Error("Không thể mở màn hình cấp quyền chỉ đọc Google Drive."))
             }
           } else {
             val token = result.accessToken
             if (!token.isNullOrBlank()) {
               inMemoryAccessToken = token
+              tokenAcquiredElapsedMs = SystemClock.elapsedRealtime()
+              lastRecoverableAuthIntent = null
+              markPersistedDriveAccess(true)
               continuation.resume(DriveAuthOutcome.Authorized(token))
             } else {
-              continuation.resume(DriveAuthOutcome.Error("Không nhận được mã truy cập Google."))
+              continuation.resume(DriveAuthOutcome.Error("Không nhận được mã truy cập chỉ đọc Google Drive."))
             }
           }
         }
@@ -414,7 +581,7 @@ class GoogleAuthManager(private val appContext: Context) {
           Log.e(TAG, "AuthorizationClient failure (statusCode=$statusCode)", e)
           val msg = when (statusCode) {
             CommonStatusCodes.DEVELOPER_ERROR, 12500 -> buildOAuthConfigMismatchMessage(statusCode)
-            CommonStatusCodes.NETWORK_ERROR -> "Không có kết nối mạng để cấp quyền Google Drive."
+            CommonStatusCodes.NETWORK_ERROR -> "Không có kết nối mạng để cấp quyền chỉ đọc Google Drive."
             else -> "Không thể kết nối Google Play Services: ${e.localizedMessage ?: "Vui lòng thử lại"}"
           }
           continuation.resume(DriveAuthOutcome.Error(msg, statusCode))
@@ -429,7 +596,7 @@ class GoogleAuthManager(private val appContext: Context) {
   ): DriveAuthOutcome {
     if (resultCode == Activity.RESULT_CANCELED && data == null) {
       return DriveAuthOutcome.Error(
-        message = "Chưa hoàn tất cấp quyền Google Drive & Sheets. Nếu Google báo Lỗi 403: access_denied, hãy kiểm tra mục Google Auth Platform → Audience của dự án edu-office (thêm Gmail vào Test users hoặc Publish App) và xóa Android OAuth Client trùng SHA-1 ở dự án cũ nếu còn tồn tại.",
+        message = "Chưa hoàn tất cấp quyền chỉ đọc Google Drive. Nếu Google báo Lỗi 403: access_denied, hãy kiểm tra mục Google Auth Platform → Audience (thêm Gmail vào Test users hoặc Publish App).",
         statusCode = CommonStatusCodes.CANCELED,
       )
     }
@@ -438,36 +605,57 @@ class GoogleAuthManager(private val appContext: Context) {
       val token = result.accessToken
       if (!token.isNullOrBlank()) {
         inMemoryAccessToken = token
+        tokenAcquiredElapsedMs = SystemClock.elapsedRealtime()
+        lastRecoverableAuthIntent = null
+        markPersistedDriveAccess(true)
         DriveAuthOutcome.Authorized(token)
       } else {
-        DriveAuthOutcome.Error("Chưa nhận được quyền truy cập Google Drive & Sheets. Tài khoản Gmail của bạn vẫn đã đăng nhập thành công.")
+        DriveAuthOutcome.Error("Chưa nhận được quyền đọc Google Drive. Tài khoản Google của bạn vẫn đã đăng nhập thành công.")
       }
     } catch (e: ApiException) {
       val code = e.statusCode
       Log.e(TAG, "Authorization intent ApiException status=$code", e)
       val msg = when (code) {
         CommonStatusCodes.CANCELED, 12501 ->
-          "Chưa hoàn tất cấp quyền Google Drive & Sheets. Nếu gặp Lỗi 403: access_denied, hãy kiểm tra Audience (Test users / Publish App) trên dự án edu-office."
+          "Chưa hoàn tất cấp quyền chỉ đọc Google Drive."
         CommonStatusCodes.DEVELOPER_ERROR, 12500 -> buildOAuthConfigMismatchMessage(code)
-        CommonStatusCodes.NETWORK_ERROR -> "Lỗi kết nối mạng khi xác thực Google Drive & Sheets."
-        else -> "Không thể hoàn tất cấp quyền Google Drive & Sheets (mã $code). Hãy kiểm tra cấu hình OAuth của dự án edu-office trên Google Cloud Console."
+        CommonStatusCodes.NETWORK_ERROR -> "Lỗi kết nối mạng khi xác thực quyền chỉ đọc Google Drive."
+        else -> "Không thể hoàn tất cấp quyền chỉ đọc Google Drive (mã $code)."
       }
       DriveAuthOutcome.Error(msg, code)
     } catch (e: Exception) {
       Log.e(TAG, "Failed to parse authorization intent result", e)
-      DriveAuthOutcome.Error("Chưa hoàn tất cấp quyền Google Drive & Sheets. Hãy kiểm tra lại kết nối và cấu hình OAuth dự án edu-office.")
+      DriveAuthOutcome.Error("Chưa hoàn tất cấp quyền chỉ đọc Google Drive. Hãy kiểm tra lại kết nối.")
     }
   }
 
+  /**
+   * Explicit user-initiated Sign Out / Switch Account ONLY:
+   * Wipes google_auth_prefs, clears cached OAuth token via GoogleAuthUtil, clears Credential Manager,
+   * and calls GoogleSignInClient.signOut() so the next sign-in always shows the account chooser.
+   */
   @Suppress("DEPRECATION")
   suspend fun signOut() {
     withContext(NonCancellable) {
+      val oldToken = inMemoryAccessToken
       inMemoryAccessToken = null
+      tokenAcquiredElapsedMs = 0L
+      lastRecoverableAuthIntent = null
+      clearPersistedAccount()
+
+      if (!oldToken.isNullOrBlank()) {
+        withContext(Dispatchers.IO) {
+          runCatching { GoogleAuthUtil.clearToken(appContext, oldToken) }
+            .onFailure { Log.w(TAG, "GoogleAuthUtil.clearToken on signOut failed", it) }
+        }
+      }
+
       runCatching {
         credentialManager.clearCredentialState(ClearCredentialStateRequest())
       }.onFailure {
         Log.w(TAG, "clearCredentialState failed", it)
       }
+
       suspendCancellableCoroutine { cont ->
         val gso = com.google.android.gms.auth.api.signin.GoogleSignInOptions.Builder(
           com.google.android.gms.auth.api.signin.GoogleSignInOptions.DEFAULT_SIGN_IN
@@ -486,7 +674,7 @@ class GoogleAuthManager(private val appContext: Context) {
     return if (!runtimeSha1.isNullOrBlank() && !runtimeSha1.equals(REGISTERED_DEBUG_SHA1, ignoreCase = true)) {
       "Chữ ký APK hiện tại ($runtimeSha1) chưa khớp với Android OAuth SHA-1 ($REGISTERED_DEBUG_SHA1) cho ${appContext.packageName}. Hãy thêm SHA-1 này vào dự án edu-office trên Firebase/Google Cloud."
     } else {
-      "Google OAuth từ chối cấu hình ứng dụng (mã $statusCode). Hãy kiểm tra Android OAuth Client (${appContext.packageName} + SHA-1) đã được tạo trong dự án edu-office (và không bị trùng ở dự án cũ gen-lang-client-0221539833), đồng thời kiểm tra danh sách Test users."
+      "Google OAuth từ chối cấu hình ứng dụng (mã $statusCode). Hãy kiểm tra Android OAuth Client (${appContext.packageName} + SHA-1) và danh sách Test users trên Google Cloud Console."
     }
   }
 

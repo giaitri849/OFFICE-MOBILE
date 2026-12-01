@@ -86,7 +86,9 @@ fun WebViewerScreen(
   var defaultUserAgent by remember { mutableStateOf<String?>(null) }
   var webViewRef by remember { mutableStateOf<WebView?>(null) }
   var lastRequestedUrl by remember(url) { mutableStateOf<String?>(null) }
-  var showRecoveryFallback by remember(url) { mutableStateOf(false) }
+  var showRecoveryFallback by remember(url) {
+    mutableStateOf(WebViewSafety.shouldPreferNativeFallback())
+  }
   var webViewInstanceKey by remember(url) { mutableIntStateOf(0) }
   var useSoftwareLayer by remember(url) {
     mutableStateOf(WebViewSafety.shouldUseSoftwareLayer(context))
@@ -247,32 +249,43 @@ fun WebViewerScreen(
             )
             Spacer(modifier = Modifier.height(12.dp))
             Text(
-              text = "Trình hiển thị web vừa tự khôi phục",
+              text = if (WebViewSafety.hasRendererCrashed()) {
+                "Trình hiển thị web vừa tự khôi phục"
+              } else {
+                "Chế độ xem an toàn cho tài liệu trực tuyến"
+              },
               style = MaterialTheme.typography.titleMedium,
+              textAlign = TextAlign.Center,
             )
             Spacer(modifier = Modifier.height(6.dp))
             Text(
-              text = "Trang tài liệu trực tuyến cần nhiều bộ nhớ hơn mức thiết bị hiện có. Bạn có thể tải lại ở chế độ nhẹ hoặc mở bằng trình duyệt.",
+              text = "Thiết bị hiện tại có thể không ổn định khi chạy WebView trực tuyến. Bạn nên mở bằng trình duyệt hoặc tải về đọc ngoại tuyến chuẩn PC.",
               style = MaterialTheme.typography.bodyMedium,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               textAlign = TextAlign.Center,
             )
             Spacer(modifier = Modifier.height(16.dp))
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-              OutlinedButton(
-                onClick = {
-                  desktopMode = false
-                  useSoftwareLayer = true
-                  showRecoveryFallback = false
-                  lastRequestedUrl = null
-                  webViewInstanceKey += 1
-                },
-              ) {
-                Text("Tải lại chế độ nhẹ")
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+              if (driveFileId != null && onDownloadOffline != null) {
+                Button(onClick = onDownloadOffline) {
+                  Text("Tải xem ngoại tuyến")
+                }
               }
               Button(onClick = { onOpenInExternalApp(url) }) {
-                Text("Mở bằng trình duyệt")
+                Text("Mở trình duyệt")
               }
+            }
+            Spacer(modifier = Modifier.height(8.dp))
+            OutlinedButton(
+              onClick = {
+                desktopMode = false
+                useSoftwareLayer = true
+                showRecoveryFallback = false
+                lastRequestedUrl = null
+                webViewInstanceKey += 1
+              },
+            ) {
+              Text("Thử mở trong ứng dụng")
             }
           }
         }
@@ -346,7 +359,6 @@ fun WebViewerScreen(
                     view: WebView?,
                     detail: RenderProcessGoneDetail?,
                   ): Boolean {
-                    val wasSoftware = useSoftwareLayer
                     WebViewSafety.recordRendererCrash()
                     view?.let { deadView ->
                       if (webViewRef === deadView) {
@@ -357,12 +369,7 @@ fun WebViewerScreen(
                     isLoading = false
                     desktopMode = false
                     lastRequestedUrl = null
-                    if (wasSoftware) {
-                      showRecoveryFallback = true
-                    } else {
-                      useSoftwareLayer = true
-                      webViewInstanceKey += 1
-                    }
+                    showRecoveryFallback = true
                     return true
                   }
                 }

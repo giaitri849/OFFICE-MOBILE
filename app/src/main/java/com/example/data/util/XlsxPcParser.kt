@@ -193,8 +193,8 @@ object XlsxPcParser {
       sheetMetas.forEachIndexed { idx, meta ->
         val rawTarget = relMap[meta.relId]
         val resolvedPath = resolveWorksheetPath(rawTarget, idx + 1)
-        val sheetBytes = entries[resolvedPath]
-          ?: entries["xl/worksheets/sheet${idx + 1}.xml"]
+        val actualPath = if (entries.containsKey(resolvedPath)) resolvedPath else "xl/worksheets/sheet${idx + 1}.xml"
+        val sheetBytes = entries[actualPath]
         if (sheetBytes != null) {
           val parsedSheet = runCatching {
             parseWorksheet(
@@ -204,9 +204,10 @@ object XlsxPcParser {
               sharedStrings = sharedStrings,
               styles = styles,
               isDate1904 = isDate1904,
+              xmlEntryPath = actualPath,
             )
           }.getOrElse {
-            XlsxWorksheet(name = meta.name, sheetIndex = idx, rowCount = 1, colCount = 1)
+            XlsxWorksheet(name = meta.name, sheetIndex = idx, rowCount = 1, colCount = 1, xmlEntryPath = actualPath)
           }
           worksheets.add(parsedSheet)
         }
@@ -230,9 +231,10 @@ object XlsxPcParser {
             sharedStrings = sharedStrings,
             styles = styles,
             isDate1904 = isDate1904,
+            xmlEntryPath = key,
           )
         }.getOrElse {
-          XlsxWorksheet(name = "Sheet${idx + 1}", sheetIndex = idx, rowCount = 1, colCount = 1)
+          XlsxWorksheet(name = "Sheet${idx + 1}", sheetIndex = idx, rowCount = 1, colCount = 1, xmlEntryPath = key)
         }
         worksheets.add(ws)
       }
@@ -743,6 +745,7 @@ object XlsxPcParser {
     sharedStrings: List<String>,
     styles: List<XlsxCellStyle>,
     isDate1904: Boolean,
+    xmlEntryPath: String? = null,
   ): XlsxWorksheet {
     val colWidthsPx = HashMap<Int, Int>()
     val rowHeightsPx = HashMap<Int, Int>()
@@ -755,7 +758,7 @@ object XlsxPcParser {
     var frozenCols = 0
     var maxRowIdx = 0
     var maxColIdx = 0
-    var defaultColWidthPx = 88
+    var defaultColWidthPx = 64
     var defaultRowHeightPx = 24
 
     val parser = createParser(xmlBytes)
@@ -772,6 +775,7 @@ object XlsxPcParser {
     var inValue = false
     var inFormula = false
     var inInlineStr = false
+    var inInlinePhonetic = false
     var inInlineText = false
     val valueSb = StringBuilder()
     val formulaSb = StringBuilder()
@@ -792,12 +796,14 @@ object XlsxPcParser {
               }
             }
             "pane" -> {
-              val state = attr(parser, "state").orEmpty().lowercase(Locale.US)
-              val xSplit = attr(parser, "xSplit")?.toDoubleOrNull()?.roundToInt() ?: 0
-              val ySplit = attr(parser, "ySplit")?.toDoubleOrNull()?.roundToInt() ?: 0
-              if (state.isEmpty() || state.contains("frozen")) {
-                frozenCols = xSplit.coerceIn(0, 12)
-                frozenRows = ySplit.coerceIn(0, 20)
+              // STRICT FREEZE PANES RULE: ONLY freeze rows/cols when original file explicitly specifies
+              // state="frozen" or state="frozenSplit". Never auto-freeze otherwise.
+              val state = attr(parser, "state").orEmpty().trim().lowercase(Locale.US)
+              if (state == "frozen" || state == "frozensplit") {
+                val xSplit = attr(parser, "xSplit")?.toDoubleOrNull()?.roundToInt() ?: 0
+                val ySplit = attr(parser, "ySplit")?.toDoubleOrNull()?.roundToInt() ?: 0
+                frozenCols = xSplit.coerceIn(0, 20)
+                frozenRows = ySplit.coerceIn(0, 50)
               }
             }
             "col" -> {
@@ -849,12 +855,17 @@ object XlsxPcParser {
               inValue = false
               inFormula = false
               inInlineStr = false
+              inInlinePhonetic = false
               inInlineText = false
             }
             "v" -> if (inCell) inValue = true
             "f" -> if (inCell) inFormula = true
-            "is" -> if (inCell) inInlineStr = true
-            "t" -> if (inCell && inInlineStr) inInlineText = true
+            "is" -> if (inCell) {
+              inInlineStr = true
+              inInlinePhonetic = false
+            }
+            "rPh" -> if (inCell && inInlineStr) inInlinePhonetic = true
+            "t" -> if (inCell && inInlineStr && !inInlinePhonetic) inInlineText = true
             "mergeCell" -> {
               attr(parser, "ref")?.let { ref ->
                 parseMergeRegion(ref)?.let { region ->
@@ -871,7 +882,7 @@ object XlsxPcParser {
             when {
               inValue -> valueSb.append(parser.text.orEmpty())
               inFormula -> formulaSb.append(parser.text.orEmpty())
-              inInlineStr && inInlineText -> inlineSb.append(parser.text.orEmpty())
+              inInlineStr && inInlineText && !inInlinePhonetic -> inlineSb.append(parser.text.orEmpty())
             }
           }
         }
@@ -881,8 +892,10 @@ object XlsxPcParser {
             "v" -> inValue = false
             "f" -> inFormula = false
             "t" -> inInlineText = false
+            "rPh" -> inInlinePhonetic = false
             "is" -> {
               inInlineStr = false
+              inInlinePhonetic = false
               inInlineText = false
             }
             "c" -> {
@@ -896,6 +909,10 @@ object XlsxPcParser {
                   } else null
 
                   var isNum = false
+                  // STRICT DATA INTEGRITY:
+                  // - String cells (s, inlineStr, str) are preserved verbatim (never coerce leading zeros on CCCD/phone/IDs).
+                  // - Formula cells ALWAYS display the cached <v> computed by PC Excel / Google Sheets (never re-evaluate).
+                  // - Numeric cells (n or omitted t) are parsed via BigDecimal to avoid float drift & 1.23E+11 truncation.
                   val displayText = when (cellType) {
                     "s" -> {
                       val idx = rawV.trim().toIntOrNull()
@@ -908,19 +925,16 @@ object XlsxPcParser {
                     else -> {
                       if (rawV.isBlank()) {
                         ""
+                      } else if (XlsxNumberFormatter.parseExactBigDecimalOrNull(rawV) != null) {
+                        isNum = true
+                        XlsxNumberFormatter.formatNumericCell(
+                          raw = rawV,
+                          numFmtId = style.numFmtId,
+                          customFormatCode = style.formatCode,
+                          isDate1904 = isDate1904,
+                        )
                       } else {
-                        val asDouble = rawV.trim().toDoubleOrNull()
-                        if (asDouble != null) {
-                          isNum = true
-                          XlsxNumberFormatter.formatNumericCell(
-                            raw = rawV,
-                            numFmtId = style.numFmtId,
-                            customFormatCode = style.formatCode,
-                            isDate1904 = isDate1904,
-                          )
-                        } else {
-                          rawV
-                        }
+                        rawV
                       }
                     }
                   }
@@ -942,6 +956,7 @@ object XlsxPcParser {
                       rawValue = rawV,
                       isNumeric = isNum,
                       styleIndex = cellStyleIdx,
+                      isForceText = (cellType == "s" || cellType == "inlineStr" || cellType == "str" || style.numFmtId == 49 || style.formatCode == "@"),
                     )
                   }
                 }
@@ -972,6 +987,7 @@ object XlsxPcParser {
       cellsByRow = cellsByRow,
       defaultColWidthPx = defaultColWidthPx,
       defaultRowHeightPx = defaultRowHeightPx,
+      xmlEntryPath = xmlEntryPath,
     )
   }
 

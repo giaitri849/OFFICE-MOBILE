@@ -1,5 +1,6 @@
 package com.example.ui.editors
 
+import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -57,6 +58,7 @@ import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.SortByAlpha
 import androidx.compose.material.icons.rounded.ViewColumn
 import androidx.compose.material.icons.rounded.ViewHeadline
+import androidx.compose.material.icons.rounded.Visibility
 import androidx.compose.material.icons.rounded.WrapText
 import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
@@ -93,6 +95,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
@@ -113,6 +116,8 @@ import com.example.data.util.SpreadsheetModel
 import com.example.data.util.WorksheetData
 import com.example.data.util.XlsxParseResult
 import com.example.data.util.XlsxPcParser
+import com.example.data.util.XlsxWorkSession
+import com.example.data.util.XlsxWorkSessionManager
 import com.example.data.util.XlsxWorkbookDocument
 import com.example.ui.theme.DocBlue
 import com.example.ui.theme.PdfRed
@@ -128,9 +133,11 @@ private const val EXCEL_HEADER_GREEN = 0xFF185C37
 @Composable
 fun ExcelEditorScreen(
   docId: String,
+  autoResumeSession: Boolean = false,
   loadDocument: suspend (String) -> OfficeDocument?,
   onBack: () -> Unit,
   onSaveDocument: (OfficeDocument, SpreadsheetModel) -> Unit,
+  onSaveDocumentAndWait: (suspend (OfficeDocument, SpreadsheetModel) -> Result<OfficeDocument>)? = null,
   onRename: (OfficeDocument) -> Unit,
   onShare: (OfficeDocument) -> Unit,
   onOpenGoogleSheetLink: () -> Unit = {},
@@ -138,15 +145,27 @@ fun ExcelEditorScreen(
   onSyncToGoogleSheet: ((OfficeDocument, SpreadsheetModel) -> Unit)? = null,
   onRefreshFromDrive: (suspend (OfficeDocument) -> Result<OfficeDocument>)? = null,
   onRequestGoogleSignIn: () -> Unit = {},
+  onSessionsChanged: () -> Unit = {},
 ) {
+  val context = LocalContext.current
   val scope = rememberCoroutineScope()
   var document by remember(docId) { mutableStateOf<OfficeDocument?>(null) }
   var isLoading by remember(docId) { mutableStateOf(true) }
   var isRefreshingFromDrive by remember(docId) { mutableStateOf(false) }
   var reloadTrigger by remember(docId) { mutableIntStateOf(0) }
+  var isDirty by remember(docId) { mutableStateOf(false) }
+  var hasSavedEditsPendingReload by remember(docId) { mutableStateOf(false) }
 
-  // PC-Layout .xlsx viewer states
+  // PC-Layout .xlsx viewer & session states
   var pcWorkbook by remember(docId) { mutableStateOf<XlsxWorkbookDocument?>(null) }
+  var originalXlsxFile by remember(docId) { mutableStateOf<File?>(null) }
+  var activeSessionId by remember(docId) { mutableStateOf("") }
+  var pendingDraftSession by remember(docId) { mutableStateOf<XlsxWorkSession?>(null) }
+  var restoredModifiedSheets by remember(docId) { mutableStateOf<Set<Int>>(emptySet()) }
+  var restoredActiveSheetIdx by remember(docId) { mutableIntStateOf(0) }
+  var restoredScrollX by remember(docId) { mutableIntStateOf(0) }
+  var restoredScrollY by remember(docId) { mutableIntStateOf(0) }
+  var startPcInEditMode by remember(docId) { mutableStateOf(false) }
   var isPcEditMode by rememberSaveable(docId) { mutableStateOf(false) }
   var showLegacyXlsDialog by remember(docId) { mutableStateOf(false) }
   var invalidOrHtmlError by remember(docId) { mutableStateOf<Pair<String, Boolean>?>(null) }
@@ -179,7 +198,7 @@ fun ExcelEditorScreen(
   var isRibbonExpanded by remember { mutableStateOf(true) }
   var showGridlines by remember { mutableStateOf(true) }
   var showHeadings by remember { mutableStateOf(true) }
-  var freezeTopRow by remember { mutableStateOf(true) }
+  var freezeTopRow by remember { mutableStateOf(false) }
   var freezeFirstColumn by remember { mutableStateOf(false) }
   var showFormulas by remember { mutableStateOf(false) }
   var showChartPanel by remember { mutableStateOf(false) }
@@ -211,52 +230,79 @@ fun ExcelEditorScreen(
     val doc = loadDocument(docId)
     document = doc
 
-    val (pcParseResult, loadedModel) = withContext(Dispatchers.IO) {
-      val file = doc?.localOfflinePath?.let { File(it) }
-      if (file != null && file.exists()) {
-        val nameLower = (doc.title + " " + file.name).lowercase()
+    val loadedFile = doc?.localOfflinePath?.let { File(it) }?.takeIf { it.exists() }
+    originalXlsxFile = loadedFile
+    val computedSessionId = XlsxWorkSessionManager.computeSessionId(
+      sourceUri = doc?.uriOrUrl ?: loadedFile?.absolutePath ?: docId,
+      fileName = doc?.title ?: loadedFile?.name ?: "Excel.xlsx",
+    )
+    activeSessionId = computedSessionId
+
+    val (pcParseResult, loadedModel, foundDraft) = withContext(Dispatchers.IO) {
+      val draft = XlsxWorkSessionManager.loadSession(context.filesDir, computedSessionId)
+      if (loadedFile != null && loadedFile.exists()) {
+        val nameLower = ((doc?.title ?: "") + " " + loadedFile.name).lowercase()
         when {
           nameLower.endsWith(".csv") || nameLower.endsWith(".tsv") -> {
-            null to OfficeXmlCodec.readCsv(file)
+            Triple(null, OfficeXmlCodec.readCsv(loadedFile), null)
           }
           else -> {
-            val parsed = XlsxPcParser.parseXlsxFile(file, doc.title)
+            val parsed = XlsxPcParser.parseXlsxFile(loadedFile, doc?.title ?: loadedFile.name)
             val editModel = when (parsed) {
-              is XlsxParseResult.LegacyXls -> LegacyOfficeReader.readLegacyXlsFile(file)
-              is XlsxParseResult.Success -> OfficeXmlCodec.readXlsx(file)
+              is XlsxParseResult.LegacyXls -> LegacyOfficeReader.readLegacyXlsFile(loadedFile)
+              is XlsxParseResult.Success -> SpreadsheetModel(sheetName = "Sheet1", rows = listOf(listOf("")))
               else -> SpreadsheetModel(sheetName = "Sheet1", rows = listOf(listOf("")))
             }
-            parsed to editModel
+            Triple(parsed, editModel, if (parsed is XlsxParseResult.Success) draft else null)
           }
         }
       } else {
-        null to SpreadsheetModel(sheetName = "Sheet1", rows = listOf(listOf("")))
+        Triple(null, SpreadsheetModel(sheetName = "Sheet1", rows = listOf(listOf(""))), null)
       }
     }
 
     when (pcParseResult) {
       is XlsxParseResult.Success -> {
-        pcWorkbook = pcParseResult.workbook
         invalidOrHtmlError = null
-        if (reloadTrigger == 0) {
-          isPcEditMode = false
+        if (foundDraft != null && autoResumeSession && reloadTrigger == 0) {
+          val (restoredWb, modSet) = XlsxWorkSessionManager.restoreWorkbook(foundDraft, pcParseResult.workbook)
+          pcWorkbook = restoredWb
+          restoredModifiedSheets = modSet
+          restoredActiveSheetIdx = foundDraft.activeSheetIndex
+          restoredScrollX = foundDraft.scrollX
+          restoredScrollY = foundDraft.scrollY
+          startPcInEditMode = true
+          pendingDraftSession = null
+        } else {
+          pcWorkbook = pcParseResult.workbook
+          restoredModifiedSheets = emptySet()
+          restoredActiveSheetIdx = 0
+          restoredScrollX = 0
+          restoredScrollY = 0
+          startPcInEditMode = false
+          pendingDraftSession = if (reloadTrigger == 0) foundDraft else null
         }
+        isPcEditMode = false
       }
       is XlsxParseResult.LegacyXls -> {
         pcWorkbook = null
+        pendingDraftSession = null
         showLegacyXlsDialog = true
         isPcEditMode = true
       }
       is XlsxParseResult.InvalidOrHtml -> {
         pcWorkbook = null
+        pendingDraftSession = null
         invalidOrHtmlError = pcParseResult.message to pcParseResult.looksLikeHtml
       }
       is XlsxParseResult.Error -> {
         pcWorkbook = null
+        pendingDraftSession = null
         invalidOrHtmlError = pcParseResult.message to false
       }
       null -> {
         pcWorkbook = null
+        pendingDraftSession = null
         isPcEditMode = true
       }
     }
@@ -278,6 +324,8 @@ fun ExcelEditorScreen(
     formulaDraft = allSheets[activeSheetIndex].rows.getOrNull(0)?.getOrNull(0).orEmpty()
     undoStack.clear()
     redoStack.clear()
+    isDirty = false
+    hasSavedEditsPendingReload = false
     isLoading = false
   }
 
@@ -293,6 +341,7 @@ fun ExcelEditorScreen(
       return
     }
     if (recordUndo) pushUndoSnapshot()
+    isDirty = true
     sheets = sheets.mapIndexed { idx, ws ->
       if (idx == activeSheetIndex) transform(ws) else ws
     }
@@ -360,6 +409,7 @@ fun ExcelEditorScreen(
     redoStack.add(sheets)
     val prev = undoStack.removeAt(undoStack.lastIndex)
     sheets = prev
+    isDirty = true
     activeSheetIndex = activeSheetIndex.coerceIn(0, prev.lastIndex)
     formulaDraft = prev[activeSheetIndex].rows.getOrNull(selectedRow)?.getOrNull(selectedCol).orEmpty()
     statusToast = "Đã hoàn tác"
@@ -370,6 +420,7 @@ fun ExcelEditorScreen(
     undoStack.add(sheets)
     val next = redoStack.removeAt(redoStack.lastIndex)
     sheets = next
+    isDirty = true
     activeSheetIndex = activeSheetIndex.coerceIn(0, next.lastIndex)
     formulaDraft = next[activeSheetIndex].rows.getOrNull(selectedRow)?.getOrNull(selectedCol).orEmpty()
     statusToast = "Đã làm lại"
@@ -575,13 +626,20 @@ fun ExcelEditorScreen(
     )
   }
 
-  // Default PC-Layout .xlsx Viewer (local & Google Drive / Sheets)
+  // Unified PC-Layout .xlsx Read-Only Viewer + Smooth Pencil PC Edit Mode
   val activePcWorkbook = pcWorkbook
-  if (!isPcEditMode && activePcWorkbook != null && activePcWorkbook.sheets.isNotEmpty()) {
+  if (activePcWorkbook != null && activePcWorkbook.sheets.isNotEmpty() && !isPcEditMode) {
     val curDoc = document
     XlsxPcViewerScreen(
       document = curDoc,
       workbook = activePcWorkbook,
+      originalXlsxFile = originalXlsxFile,
+      sessionId = activeSessionId,
+      initialModifiedSheets = restoredModifiedSheets,
+      initialActiveSheetIndex = restoredActiveSheetIdx,
+      initialScrollX = restoredScrollX,
+      initialScrollY = restoredScrollY,
+      initialEditMode = startPcInEditMode,
       isRefreshingFromDrive = isRefreshingFromDrive,
       onRefreshFromDrive = if (curDoc != null && onRefreshFromDrive != null) {
         {
@@ -596,11 +654,87 @@ fun ExcelEditorScreen(
         }
       } else null,
       onOpenDriveOrSheetLink = onOpenGoogleSheetLink,
-      onSwitchToEditor = { isPcEditMode = true },
+      onSessionsChanged = onSessionsChanged,
       onBack = onBack,
       onShare = onShare,
     )
+
+    pendingDraftSession?.let { draft ->
+      XlsxRestoreSessionDialog(
+        fileName = draft.fileName,
+        lastEditedMillis = draft.lastEditedMillis,
+        onResumeSession = {
+          val (restoredWb, modSet) = XlsxWorkSessionManager.restoreWorkbook(draft, activePcWorkbook)
+          pendingDraftSession = null
+          restoredModifiedSheets = modSet
+          restoredActiveSheetIdx = draft.activeSheetIndex
+          restoredScrollX = draft.scrollX
+          restoredScrollY = draft.scrollY
+          startPcInEditMode = true
+          pcWorkbook = restoredWb
+        },
+        onOpenOriginalDiscardDraft = {
+          pendingDraftSession = null
+          scope.launch {
+            withContext(Dispatchers.IO) {
+              XlsxWorkSessionManager.deleteSession(context.filesDir, draft.sessionId)
+            }
+            onSessionsChanged()
+          }
+        },
+      )
+    }
     return
+  }
+
+  fun saveLocalCopy() {
+    val curDoc = document ?: return
+    val model = buildWorkbookModel()
+    if (onSaveDocumentAndWait != null) {
+      scope.launch {
+        onSaveDocumentAndWait(curDoc, model).onSuccess { saved ->
+          document = saved
+          isDirty = false
+          hasSavedEditsPendingReload = true
+          statusToast = "Đã lưu bản sao bảng tính Excel"
+        }
+      }
+    } else {
+      onSaveDocument(curDoc, model)
+      isDirty = false
+      hasSavedEditsPendingReload = true
+      statusToast = "Đã lưu bản sao bảng tính Excel"
+    }
+  }
+
+  fun switchBackToPcViewer() {
+    val curDoc = document
+    if (isDirty && curDoc != null) {
+      val model = buildWorkbookModel()
+      scope.launch {
+        if (onSaveDocumentAndWait != null) {
+          onSaveDocumentAndWait(curDoc, model).onSuccess { saved ->
+            document = saved
+          }
+        } else {
+          onSaveDocument(curDoc, model)
+        }
+        isDirty = false
+        hasSavedEditsPendingReload = false
+        reloadTrigger += 1
+        isPcEditMode = false
+      }
+    } else if (hasSavedEditsPendingReload) {
+      hasSavedEditsPendingReload = false
+      reloadTrigger += 1
+      isPcEditMode = false
+    } else {
+      isPcEditMode = false
+    }
+  }
+
+  BackHandler(enabled = activePcWorkbook != null && isPcEditMode) {
+    switchBackToPcViewer()
   }
 
   Scaffold(
@@ -632,7 +766,8 @@ fun ExcelEditorScreen(
             )
             Text(
               text = buildString {
-                append(if (isFromGoogleSheet) "Google Sheet • Excel PC" else "Excel PC (.xlsx)")
+                append(if (isFromGoogleSheet) "Google Sheet • " else "Excel (.xlsx) • ")
+                append(if (isDirty) "Chưa lưu" else "Đã lưu")
                 append(" • ${currentSheet.name}")
                 if (isSheetProtected) append(" • Khóa")
               },
@@ -644,6 +779,16 @@ fun ExcelEditorScreen(
           }
         },
         actions = {
+          if (pcWorkbook != null) {
+            IconButton(
+              onClick = { switchBackToPcViewer() },
+              modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("excel_switch_to_pc_viewer"),
+            ) {
+              Icon(Icons.Rounded.Visibility, contentDescription = "Xem chuẩn Excel PC")
+            }
+          }
           IconButton(
             onClick = { performUndo() },
             enabled = undoStack.isNotEmpty(),
@@ -673,7 +818,7 @@ fun ExcelEditorScreen(
             Icon(Icons.Rounded.FindReplace, contentDescription = "Tìm và thay thế")
           }
           IconButton(
-            onClick = { document?.let { onSaveDocument(it, buildWorkbookModel()) } },
+            onClick = { saveLocalCopy() },
             modifier = Modifier
               .minimumInteractiveComponentSize()
               .testTag("excel_save_button"),
@@ -735,7 +880,7 @@ fun ExcelEditorScreen(
                   icon = Icons.Rounded.Save,
                   selected = true,
                   accentColor = SheetGreen,
-                  onClick = { document?.let { onSaveDocument(it, buildWorkbookModel()) } },
+                  onClick = { saveLocalCopy() },
                 )
                 CompactRibbonToolButton(
                   label = "Đổi tên",
@@ -761,18 +906,6 @@ fun ExcelEditorScreen(
                   modifier = Modifier.testTag("excel_open_gsheet_link_btn"),
                 )
                 if (isFromGoogleSheet && document != null) {
-                  if (onSyncToGoogleSheet != null) {
-                    CompactRibbonToolButton(
-                      label = "Đồng bộ Sheet",
-                      icon = Icons.Rounded.CloudUpload,
-                      selected = true,
-                      accentColor = SheetGreen,
-                      onClick = {
-                        document?.let { d -> onSyncToGoogleSheet(d, buildWorkbookModel()) }
-                      },
-                      modifier = Modifier.testTag("excel_sync_gsheet_btn"),
-                    )
-                  }
                   CompactRibbonToolButton(
                     label = "Xem bản Web",
                     icon = Icons.Rounded.OpenInBrowser,

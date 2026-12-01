@@ -7,11 +7,8 @@ import okhttp3.ResponseBody
 import retrofit2.Response
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
-import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.Header
-import retrofit2.http.PATCH
-import retrofit2.http.POST
 import retrofit2.http.Path
 import retrofit2.http.Query
 import retrofit2.http.Streaming
@@ -30,21 +27,6 @@ interface GoogleDriveApi {
     @Query("includeItemsFromAllDrives") includeItemsFromAllDrives: Boolean = true,
     @Query("supportsAllDrives") supportsAllDrives: Boolean = true,
   ): DriveFileListResponse
-
-  @POST("drive/v3/files")
-  suspend fun createFile(
-    @Header("Authorization") bearerToken: String,
-    @Body request: CreateDriveFileRequest,
-    @Query("fields") fields: String = "id, name, mimeType, size, modifiedTime, webViewLink, iconLink",
-  ): DriveFileDto
-
-  @PATCH("drive/v3/files/{fileId}")
-  suspend fun renameFile(
-    @Header("Authorization") bearerToken: String,
-    @Path("fileId") fileId: String,
-    @Body request: UpdateDriveFileRequest,
-    @Query("fields") fields: String = "id, name, mimeType, size, modifiedTime, webViewLink, iconLink",
-  ): DriveFileDto
 
   @GET("drive/v3/files/{fileId}")
   suspend fun getFileMetadata(

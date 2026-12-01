@@ -31,22 +31,26 @@ sealed interface DriveExcelDownloadResult {
 }
 
 /**
- * Dedicated OkHttp-based Google Drive & Google Sheets Excel (.xlsx) downloader.
+ * Strictly Read-Only OkHttp-based Google Drive & Google Sheets Excel (.xlsx) downloader.
+ * - Uses ONLY HTTP GET requests (NEVER POST/PUT/PATCH/DELETE).
  * - Uses ONLY OkHttp (zero google-api-services-drive / google-api-client desktop libraries).
  * - Resolves metadata first when authenticated (avoids 403 fileNotDownloadable):
- *   + Google Sheet -> /files/{id}/export?mimeType=application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
- *   + Uploaded Excel -> /files/{id}?alt=media
+ *   + Google Sheet -> GET /drive/v3/files/{id}/export?mimeType=application/vnd.openxmlformats-officedocument.spreadsheetml.sheet
+ *   + Uploaded Excel -> GET /drive/v3/files/{id}?alt=media
+ * - Automatic 1-time silent retry on HTTP 401 Unauthorized via [onTokenUnauthorized].
  * - Supports public shared links without login:
- *   + docs.google.com/spreadsheets/d/{ID} -> /export?format=xlsx
- *   + drive.google.com/file/d/{ID} -> /uc?export=download&id={ID} (auto-follows HTTP 302 redirects)
- * - Verifies ZIP magic signature (0x50, 0x4B) before passing to the offline .xlsx parser.
- * - Stores files in cacheDir/drive_excel/ and supports automatic stale-cache cleanup.
+ *   + docs.google.com/spreadsheets/d/{ID} -> GET /export?format=xlsx
+ *   + drive.google.com/file/d/{ID} -> GET /uc?export=download&id={ID} (follows HTTP 302 redirects)
+ * - Strictly verifies ZIP magic bytes (0x50, 0x4B = "PK") before passing to the offline .xlsx parser.
+ * - Stores read-only copies strictly inside cacheDir/readonly_excel_cache/.
  */
 object DriveExcelDownloader {
-  const val CACHE_SUBDIR = "drive_excel"
+  const val CACHE_SUBDIR = "readonly_excel_cache"
   const val MIME_GOOGLE_SHEET = "application/vnd.google-apps.spreadsheet"
   const val MIME_XLSX = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
   private const val MAX_DOWNLOAD_BYTES = 35L * 1024L * 1024L // 35 MB safety guard
+
+  private val validFileIdPattern = Regex("^[a-zA-Z0-9_-]{10,}$")
 
   private val httpClient: OkHttpClient by lazy {
     OkHttpClient.Builder()
@@ -74,16 +78,19 @@ object DriveExcelDownloader {
     File(appCacheDir, CACHE_SUBDIR).apply { mkdirs() }
 
   /**
-   * Automatically removes cached Drive Excel files older than [maxAgeMillis] (default 24 hours).
+   * Automatically removes cached read-only Drive Excel files older than [maxAgeMillis] (default 24 hours).
    */
   fun cleanupStaleCache(appCacheDir: File, maxAgeMillis: Long = 24L * 60L * 60L * 1000L) {
     runCatching {
-      val dir = File(appCacheDir, CACHE_SUBDIR)
-      if (!dir.exists() || !dir.isDirectory) return
       val cutoff = System.currentTimeMillis() - maxAgeMillis
-      dir.listFiles()?.forEach { f ->
-        if (f.isFile && f.lastModified() < cutoff) {
-          f.delete()
+      listOf(CACHE_SUBDIR, "drive_excel").forEach { sub ->
+        val dir = File(appCacheDir, sub)
+        if (dir.exists() && dir.isDirectory) {
+          dir.listFiles()?.forEach { f ->
+            if (f.isFile && (maxAgeMillis <= 0L || f.lastModified() < cutoff)) {
+              f.delete()
+            }
+          }
         }
       }
     }
@@ -96,9 +103,10 @@ object DriveExcelDownloader {
     knownMimeType: String? = null,
     titleHint: String? = null,
     accessToken: String? = null,
+    onTokenUnauthorized: (suspend (expiredToken: String) -> String?)? = null,
   ): DriveExcelDownloadResult = withContext(Dispatchers.IO) {
     val cleanId = fileId.trim()
-    if (cleanId.isBlank()) {
+    if (!validFileIdPattern.matches(cleanId)) {
       return@withContext DriveExcelDownloadResult.Failure("Không tìm thấy mã tệp Google Drive hợp lệ trong đường dẫn.")
     }
 
@@ -107,26 +115,29 @@ object DriveExcelDownloader {
 
     var resolvedName = titleHint?.takeIf { it.isNotBlank() } ?: "BangTinh_$safeId.xlsx"
     var resolvedMime = knownMimeType.orEmpty()
+    var activeToken = accessToken?.takeIf { it.isNotBlank() }
+    var hasRetried401 = false
     var tokenExpired = false
     var sawHtmlResponse = false
 
-    // 1. Authenticated Drive REST API v3 flow (check metadata first to avoid 403 fileNotDownloadable)
-    if (!accessToken.isNullOrBlank()) {
-      val metaResult = fetchDriveMetadata(cleanId, accessToken)
+    // 1. Authenticated Drive REST API v3 GET-only flow with automatic 1-time silent 401 refresh retry
+    while (!activeToken.isNullOrBlank()) {
+      var got401ThisPass = false
+      val metaResult = fetchDriveMetadata(cleanId, activeToken)
       when (metaResult) {
         is MetadataFetch.Ok -> {
           if (metaResult.name.isNotBlank()) resolvedName = metaResult.name
           if (metaResult.mimeType.isNotBlank()) resolvedMime = metaResult.mimeType
         }
         is MetadataFetch.Unauthorized -> {
-          tokenExpired = true
+          got401ThisPass = true
         }
         is MetadataFetch.Error -> {
-          // Continue to try direct/public fallback if metadata couldn't be read
+          // Continue to download attempt or public fallback
         }
       }
 
-      if (!tokenExpired) {
+      if (!got401ThisPass) {
         val isGoogleSheet = resolvedMime.equals(MIME_GOOGLE_SHEET, ignoreCase = true) ||
           (resolvedMime.isBlank() && SharedLinkParser.isGoogleSheetUrl(sourceUrl))
         val downloadUrl = if (isGoogleSheet) {
@@ -135,9 +146,9 @@ object DriveExcelDownloader {
           "https://www.googleapis.com/drive/v3/files/$cleanId?alt=media&supportsAllDrives=true"
         }
 
-        val outcome = executeBinaryDownload(
+        val outcome = executeReadOnlyGetDownload(
           url = downloadUrl,
-          bearerToken = accessToken,
+          bearerToken = activeToken,
           cacheDir = cacheDir,
           safeId = safeId,
           fallbackName = resolvedName,
@@ -153,17 +164,18 @@ object DriveExcelDownloader {
             )
           }
           is BinaryDownloadOutcome.Unauthorized -> {
-            tokenExpired = true
+            got401ThisPass = true
           }
           is BinaryDownloadOutcome.HtmlReturned -> {
             sawHtmlResponse = true
+            break
           }
           is BinaryDownloadOutcome.HttpError -> {
-            // If ?alt=media returned 403 fileNotDownloadable on a Sheet whose mime wasn't known, retry /export
+            // If ?alt=media returned 403 fileNotDownloadable on a Sheet whose mime wasn't known, retry GET /export
             if (!isGoogleSheet && outcome.code == 403) {
-              val exportRetry = executeBinaryDownload(
+              val exportRetry = executeReadOnlyGetDownload(
                 url = "https://www.googleapis.com/drive/v3/files/$cleanId/export?mimeType=$MIME_XLSX",
-                bearerToken = accessToken,
+                bearerToken = activeToken,
                 cacheDir = cacheDir,
                 safeId = safeId,
                 fallbackName = resolvedName,
@@ -176,19 +188,39 @@ object DriveExcelDownloader {
                   fileId = cleanId,
                   isLegacyXls = exportRetry.isLegacyXls,
                 )
+              } else if (exportRetry is BinaryDownloadOutcome.Unauthorized) {
+                got401ThisPass = true
+              } else {
+                break
               }
+            } else {
+              break
             }
           }
           is BinaryDownloadOutcome.NetworkError -> {
             return@withContext DriveExcelDownloadResult.Failure(
-              "Lỗi kết nối mạng khi tải tệp từ Google Drive: ${outcome.message}"
+              "Lỗi kết nối mạng khi tải bản đọc từ Google Drive: ${outcome.message}"
             )
           }
         }
       }
+
+      if (got401ThisPass) {
+        if (!hasRetried401 && onTokenUnauthorized != null) {
+          hasRetried401 = true
+          val refreshed = runCatching { onTokenUnauthorized(activeToken) }.getOrNull()
+          if (!refreshed.isNullOrBlank()) {
+            activeToken = refreshed
+            continue
+          }
+        }
+        tokenExpired = true
+        break
+      }
+      break
     }
 
-    // 2. Public shared link flow (works without login for public / anyone-with-link files)
+    // 2. Public shared link GET-only flow (works without login for public / anyone-with-link files)
     val isSheetUrl = SharedLinkParser.isGoogleSheetUrl(sourceUrl) ||
       resolvedMime.equals(MIME_GOOGLE_SHEET, ignoreCase = true)
     val publicCandidates = buildList {
@@ -202,7 +234,7 @@ object DriveExcelDownloader {
     }.distinct()
 
     for (candidateUrl in publicCandidates) {
-      val outcome = executeBinaryDownload(
+      val outcome = executeReadOnlyGetDownload(
         url = candidateUrl,
         bearerToken = null,
         cacheDir = cacheDir,
@@ -234,7 +266,7 @@ object DriveExcelDownloader {
     // 3. Friendly Vietnamese guidance when Drive returned HTML / private / expired token / virus scan warning
     return@withContext when {
       tokenExpired -> DriveExcelDownloadResult.AuthOrAccessError(
-        message = "Phiên đăng nhập Google Drive đã hết hạn. Vui lòng đăng nhập lại Google để tải tệp Excel này.",
+        message = "Quyền truy cập chỉ đọc Google Drive cần được xác nhận lại. Vui lòng kiểm tra kết nối hoặc cấp lại quyền xem tệp.",
         needsSignIn = true,
         tokenExpired = true,
       )
@@ -287,7 +319,7 @@ object DriveExcelDownloader {
     data class NetworkError(val message: String) : BinaryDownloadOutcome
   }
 
-  private fun executeBinaryDownload(
+  private fun executeReadOnlyGetDownload(
     url: String,
     bearerToken: String?,
     cacheDir: File,
@@ -316,7 +348,7 @@ object DriveExcelDownloader {
         val bytes = resp.body?.bytes() ?: return BinaryDownloadOutcome.HttpError(resp.code)
         if (bytes.isEmpty()) return BinaryDownloadOutcome.HttpError(resp.code)
 
-        // Strictly check ZIP magic bytes (0x50, 0x4B = "PK") before accepting as .xlsx
+        // Strictly check ZIP magic bytes (0x50, 0x4B = "PK") or legacy OLE2 (0xD0, 0xCF, 0x11, 0xE0)
         val isZip = XlsxPcParser.isZipFileSignature(bytes)
         val isOle2 = XlsxPcParser.isOle2BinarySignature(bytes)
         if (!isZip && !isOle2) {
@@ -335,7 +367,12 @@ object DriveExcelDownloader {
           "${rawName.substringBeforeLast('.')}.$ext"
         }
 
-        val outFile = File(cacheDir, "drive_${safeId}.$ext")
+        // Confine cached copy strictly inside cacheDir/readonly_excel_cache/
+        val outFile = File(cacheDir, "readonly_${safeId}.$ext")
+        val canonicalBase = cacheDir.canonicalPath.trimEnd(File.separatorChar) + File.separator
+        if (!outFile.canonicalPath.startsWith(canonicalBase)) {
+          return BinaryDownloadOutcome.NetworkError("Đường dẫn lưu tệp tạm không hợp lệ.")
+        }
         outFile.writeBytes(bytes)
         BinaryDownloadOutcome.Saved(
           file = outFile,

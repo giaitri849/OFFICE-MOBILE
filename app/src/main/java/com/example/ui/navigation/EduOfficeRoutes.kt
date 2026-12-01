@@ -32,6 +32,7 @@ data class WordEditorRoute(
 @Serializable
 data class ExcelEditorRoute(
   val docId: String,
+  val autoResumeSession: Boolean = false,
 )
 
 @Serializable

@@ -15,8 +15,10 @@ import java.util.concurrent.atomic.AtomicInteger
 
 /**
  * Process-wide Chromium WebView stability manager.
- * Prevents recurring `aw_browser_terminator.cc Renderer process crash detected (code -1)` crashes
- * caused by virtualized GPU compositing (emulators / SwiftShader), low-RAM LMK kills, or double-destroy.
+ * Prevents `aw_browser_terminator.cc Renderer process crash detected (code -1)` crashes caused by:
+ * - Virtualized GPU / Cuttlefish / SwiftShader emulators where Chromium's sandboxed renderer crashes.
+ * - Premature LMK/ActivityManager renderer kills from `waivedWhenNotVisible = true`.
+ * - Double-destroy or repeated WebView respawns after an initial renderer failure.
  */
 object WebViewSafety {
   private val forceSoftwareLayer = AtomicBoolean(false)
@@ -59,12 +61,13 @@ object WebViewSafety {
   }
 
   /**
-   * Returns true if WebView should render using software layer compositing from the very first frame
-   * (avoids GPU/Viz renderer process crashes on emulators, virtual GPUs, or after any prior crash).
+   * Returns true if a newly created WebView should use software layer compositing
+   * (only after a prior renderer crash or on explicitly low-RAM devices, avoiding unnecessary
+   * oversized software bitmap allocations on healthy physical hardware).
    */
   fun shouldUseSoftwareLayer(context: Context): Boolean {
     if (forceSoftwareLayer.get()) return true
-    if (isVirtualOrEmulatorDevice() || isLowRamDevice(context)) {
+    if (isLowRamDevice(context)) {
       forceSoftwareLayer.set(true)
       return true
     }
@@ -72,10 +75,18 @@ object WebViewSafety {
   }
 
   /**
-   * Returns true when Chromium's WebView renderer has proven unstable in this app session,
-   * allowing offline viewers (Excel/PowerPoint) to switch directly to native Compose rendering.
+   * Returns true when offline document viewers (Word, Excel, PowerPoint) should render directly
+   * with our native Jetpack Compose PC-layout engines instead of spawning Chromium's sandboxed
+   * renderer process:
+   * - On virtualized/cloud emulators (Cuttlefish/SwiftShader/AVD), Chromium's sandboxed renderer
+   *   terminates with `code -1`; using native Compose immediately guarantees 0 renderer crashes.
+   * - On physical devices, WebView runs by default and switches immediately to native Compose
+   *   after the very first crash (`>= 1`) so no second crash can occur.
    */
-  fun shouldPreferNativeFallback(): Boolean = totalRendererCrashes.get() >= 2
+  fun shouldPreferNativeFallback(): Boolean =
+    isVirtualOrEmulatorDevice() || totalRendererCrashes.get() >= 1
+
+  fun hasRendererCrashed(): Boolean = totalRendererCrashes.get() > 0
 
   fun recordRendererCrash(): Int {
     forceSoftwareLayer.set(true)
@@ -88,8 +99,9 @@ object WebViewSafety {
     }
     if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
       runCatching {
-        // Waive importance when not visible so Android unbinds cleanly instead of SIGKILLing (-1)
-        webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, true)
+        // Keep RENDERER_PRIORITY_IMPORTANT even when temporarily obscured (dialogs, mode switches,
+        // Compose layout transitions) so Android does not SIGKILL (-1) the renderer process.
+        webView.setRendererPriorityPolicy(WebView.RENDERER_PRIORITY_IMPORTANT, false)
       }
     }
   }

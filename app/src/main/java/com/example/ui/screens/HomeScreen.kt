@@ -19,10 +19,13 @@ import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.clickable
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.HelpOutline
 import androidx.compose.material.icons.automirrored.rounded.ViewList
 import androidx.compose.material.icons.rounded.AddCircleOutline
+import androidx.compose.material.icons.rounded.DeleteOutline
+import androidx.compose.material.icons.rounded.EditNote
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.GridView
 import androidx.compose.material.icons.rounded.History
@@ -65,6 +68,8 @@ import com.example.R
 import com.example.data.model.DocumentType
 import com.example.data.model.OfficeDocument
 import com.example.data.model.ViewMode
+import com.example.data.util.XlsxWorkSessionManager
+import com.example.data.util.XlsxWorkSessionSummary
 import com.example.ui.EduOfficeUiState
 import com.example.ui.components.AccountAvatar
 import com.example.ui.components.CategoryQuickActionSheet
@@ -73,6 +78,7 @@ import com.example.ui.components.DocumentGridCard
 import com.example.ui.components.DocumentListRow
 import com.example.ui.components.EduOfficeLogoMark
 import com.example.ui.components.formatTimestamp
+import com.example.ui.theme.SheetGreen
 import kotlinx.coroutines.launch
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -91,6 +97,8 @@ fun HomeScreen(
   onOpenCreateSheet: (DocumentType) -> Unit,
   onOpenGoogleSheetLink: () -> Unit = {},
   onOpenGoogleDocLink: () -> Unit = {},
+  onResumeExcelSession: (XlsxWorkSessionSummary) -> Unit = {},
+  onDeleteExcelSession: (String) -> Unit = {},
   onNavigateSettings: () -> Unit,
   onCheckUpdates: () -> Unit,
   onNavigateHelp: () -> Unit,
@@ -364,6 +372,94 @@ fun HomeScreen(
                     onClick = { quickCategorySheet = docType },
                     modifier = Modifier.weight(1f),
                   )
+                }
+              }
+            }
+          }
+
+          // In-progress Excel work sessions ("Phiên làm việc đang dở")
+          if (uiState.excelWorkSessions.isNotEmpty()) {
+            item(key = "work_sessions_header") {
+              SectionHeader(
+                title = "Phiên làm việc đang dở",
+                count = uiState.excelWorkSessions.size,
+                modifier = Modifier.padding(top = 6.dp),
+              )
+            }
+            items(uiState.excelWorkSessions, key = { "session_${it.sessionId}" }) { session ->
+              Surface(
+                shape = RoundedCornerShape(16.dp),
+                color = MaterialTheme.colorScheme.surface,
+                border = BorderStroke(1.dp, SheetGreen.copy(alpha = 0.45f)),
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .clickable { onResumeExcelSession(session) }
+                  .testTag("home_excel_session_${session.sessionId}"),
+              ) {
+                Row(
+                  modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 14.dp, vertical = 12.dp),
+                  verticalAlignment = Alignment.CenterVertically,
+                  horizontalArrangement = Arrangement.spacedBy(12.dp),
+                ) {
+                  Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = SheetGreen.copy(alpha = 0.14f),
+                    modifier = Modifier.size(42.dp),
+                  ) {
+                    Box(contentAlignment = Alignment.Center) {
+                      Icon(
+                        imageVector = Icons.Rounded.EditNote,
+                        contentDescription = null,
+                        tint = SheetGreen,
+                        modifier = Modifier.size(24.dp),
+                      )
+                    }
+                  }
+                  Column(modifier = Modifier.weight(1f)) {
+                    Text(
+                      text = session.fileName,
+                      style = MaterialTheme.typography.titleSmall,
+                      fontWeight = FontWeight.Bold,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                    Spacer(modifier = Modifier.height(2.dp))
+                    Text(
+                      text = "Sheet: ${session.activeSheetName} • Lưu lúc ${XlsxWorkSessionManager.formatSessionTime(session.lastEditedMillis)}",
+                      style = MaterialTheme.typography.bodySmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                  Surface(
+                    shape = RoundedCornerShape(999.dp),
+                    color = SheetGreen,
+                    modifier = Modifier.clickable { onResumeExcelSession(session) },
+                  ) {
+                    Text(
+                      text = "Tiếp tục",
+                      style = MaterialTheme.typography.labelSmall,
+                      fontWeight = FontWeight.Bold,
+                      color = androidx.compose.ui.graphics.Color.White,
+                      modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                    )
+                  }
+                  IconButton(
+                    onClick = { onDeleteExcelSession(session.sessionId) },
+                    modifier = Modifier
+                      .size(36.dp)
+                      .testTag("home_delete_session_${session.sessionId}"),
+                  ) {
+                    Icon(
+                      imageVector = Icons.Rounded.DeleteOutline,
+                      contentDescription = "Xóa phiên làm việc nháp",
+                      tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                      modifier = Modifier.size(19.dp),
+                    )
+                  }
                 }
               }
             }

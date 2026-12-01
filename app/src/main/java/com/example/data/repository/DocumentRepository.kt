@@ -16,8 +16,6 @@ import com.example.data.model.OfficeDocument
 import com.example.data.model.ParsedSharedLink
 import com.example.data.model.ThemePreference
 import com.example.data.model.ViewMode
-import com.example.data.remote.BatchUpdateValuesRequest
-import com.example.data.remote.CreateDriveFileRequest
 import com.example.data.remote.DriveExcelDownloadResult
 import com.example.data.remote.DriveExcelDownloader
 import com.example.data.remote.DriveFileDto
@@ -25,18 +23,16 @@ import com.example.data.remote.DriveWordDownloadResult
 import com.example.data.remote.DriveWordDownloader
 import com.example.data.remote.GoogleDriveApi
 import com.example.data.remote.GoogleSheetsApi
-import com.example.data.remote.UpdateDriveFileRequest
-import com.example.data.remote.ValueRangeDto
 import com.example.data.util.DocxPcParser
 import com.example.data.util.ExternalAppResolver
-import com.example.data.util.FormulaEvaluator
 import com.example.data.util.OfficeXmlCodec
 import com.example.data.util.PresentationModel
 import com.example.data.util.SampleFilesInitializer
 import com.example.data.util.SharedLinkParser
 import com.example.data.util.SpreadsheetModel
 import com.example.data.util.WordParagraph
-import com.example.data.util.WorksheetData
+import com.example.data.util.XlsxWorkSessionManager
+import com.example.data.util.XlsxWorkSessionSummary
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
@@ -119,12 +115,29 @@ class DocumentRepository(
     return doc
   }
 
+  suspend fun listExcelWorkSessions(): List<XlsxWorkSessionSummary> = withContext(Dispatchers.IO) {
+    XlsxWorkSessionManager.listSessionSummaries(context.filesDir)
+  }
+
+  suspend fun deleteExcelWorkSession(sessionId: String): Boolean = withContext(Dispatchers.IO) {
+    XlsxWorkSessionManager.deleteSession(context.filesDir, sessionId)
+  }
+
   suspend fun importLocalUri(uri: Uri): OfficeDocument = withContext(Dispatchers.IO) {
-    runCatching {
+    val tookReadWrite = runCatching {
       context.contentResolver.takePersistableUriPermission(
         uri,
-        Intent.FLAG_GRANT_READ_URI_PERMISSION,
+        Intent.FLAG_GRANT_READ_URI_PERMISSION or Intent.FLAG_GRANT_WRITE_URI_PERMISSION,
       )
+      true
+    }.getOrDefault(false)
+    if (!tookReadWrite) {
+      runCatching {
+        context.contentResolver.takePersistableUriPermission(
+          uri,
+          Intent.FLAG_GRANT_READ_URI_PERMISSION,
+        )
+      }
     }
 
     var displayName = "Tài liệu thiết bị"
@@ -146,9 +159,15 @@ class DocumentRepository(
     val mimeType = ExternalAppResolver.resolveMimeType(displayName, rawMimeType)
     val docType = SharedLinkParser.detectDocumentTypeFromMimeOrName(mimeType, displayName)
 
-    val offlineDir = File(context.filesDir, "offline_docs").apply { mkdirs() }
+    // Strictly read-only input stream: NEVER open OutputStream on the external device URI.
+    // Excel files are copied into cacheDir/readonly_excel_cache/ so original files are never modified.
+    val targetDir = if (docType == DocumentType.SHEET) {
+      DriveExcelDownloader.cacheDirFor(context.cacheDir)
+    } else {
+      File(context.filesDir, "offline_docs").apply { mkdirs() }
+    }
     val safeName = displayName.replace(Regex("[^a-zA-Z0-9._-]"), "_")
-    val localCopy = File(offlineDir, "${System.currentTimeMillis()}_$safeName")
+    val localCopy = File(targetDir, "${System.currentTimeMillis()}_$safeName")
     context.contentResolver.openInputStream(uri)?.use { input ->
       FileOutputStream(localCopy).use { output ->
         input.copyTo(output)
@@ -347,7 +366,10 @@ class DocumentRepository(
 
   private fun resolveWritableFile(doc: OfficeDocument, defaultExt: String): File {
     val existing = doc.localOfflinePath?.let { File(it) }
-    if (existing != null && existing.exists() && !doc.isSample) {
+    val cacheRoot = context.cacheDir.canonicalPath
+    val isInsideReadOnlyCache = existing != null &&
+      runCatching { existing.canonicalPath.startsWith(cacheRoot) }.getOrDefault(false)
+    if (existing != null && existing.exists() && !doc.isSample && !isInsideReadOnlyCache) {
       val lower = existing.name.lowercase()
       if (lower.endsWith(".$defaultExt") ||
         lower.endsWith(".txt") || lower.endsWith(".text") ||
@@ -404,36 +426,22 @@ class DocumentRepository(
     accessToken: String,
     title: String,
     type: DocumentType,
-  ): Result<OfficeDocument> = withContext(Dispatchers.IO) {
-    runCatching {
-      val mimeType = when (type) {
-        DocumentType.DOC -> "application/vnd.google-apps.document"
-        DocumentType.SHEET -> "application/vnd.google-apps.spreadsheet"
-        DocumentType.SLIDE -> "application/vnd.google-apps.presentation"
-        else -> "application/vnd.google-apps.document"
-      }
-      val dto = driveApi.createFile(
-        bearerToken = "Bearer $accessToken",
-        request = CreateDriveFileRequest(name = title.trim().ifEmpty { "Tài liệu Edu Office" }, mimeType = mimeType),
-      )
-      val doc = dto.toOfficeDocument()
-      dao.upsertDocument(RecentDocumentEntity.fromModel(doc))
-      prefsDataStore.updateLastSyncMillis(System.currentTimeMillis())
-      doc
-    }
-  }
+  ): Result<OfficeDocument> = Result.failure(
+    IllegalStateException("Edu Office chỉ sử dụng quyền chỉ đọc Google Drive (drive.readonly) để bảo vệ tuyệt đối tệp gốc.")
+  )
 
   suspend fun fetchSharedGoogleSheetToLocalXlsx(
     parsed: ParsedSharedLink,
     accessToken: String? = null,
     saveToRecent: Boolean = true,
+    onTokenUnauthorized: (suspend (expiredToken: String) -> String?)? = null,
   ): Result<OfficeDocument> = withContext(Dispatchers.IO) {
     runCatching {
       val fileId = parsed.driveFileId?.takeIf { it.isNotBlank() }
         ?: DriveExcelDownloader.extractFileId(parsed.url)
         ?: error("Không tìm thấy mã tệp Google Drive / Google Sheets trong đường dẫn.")
 
-      // Primary path: dedicated metadata-first & public-link downloader into cacheDir/drive_excel/
+      // Strictly read-only HTTP GET download into cacheDir/readonly_excel_cache/ (never rewrites original .xlsx)
       val downloadOutcome = DriveExcelDownloader.downloadExcelFromDriveOrLink(
         appCacheDir = context.cacheDir,
         fileId = fileId,
@@ -443,6 +451,7 @@ class DocumentRepository(
         } else null,
         titleHint = parsed.title,
         accessToken = accessToken,
+        onTokenUnauthorized = onTokenUnauthorized,
       )
 
       when (downloadOutcome) {
@@ -471,66 +480,6 @@ class DocumentRepository(
           return@runCatching doc
         }
         is DriveExcelDownloadResult.AuthOrAccessError -> {
-          // If authenticated on a Google Sheet, try Sheets API v4 fallback before giving up
-          if (!accessToken.isNullOrBlank() && SharedLinkParser.isGoogleSheetUrl(parsed.url)) {
-            val cacheDir = DriveExcelDownloader.cacheDirFor(context.cacheDir)
-            val safeId = fileId.replace(Regex("[^a-zA-Z0-9_-]"), "_").take(48)
-            val outFile = File(cacheDir, "drive_${safeId}.xlsx")
-            val sheetsTitle = runCatching {
-              val bearer = "Bearer $accessToken"
-              val meta = sheetsApi.getSpreadsheetMetadata(bearerToken = bearer, spreadsheetId = fileId)
-              val sheetTitles = meta.sheets.mapNotNull { it.properties?.title?.takeIf { t -> t.isNotBlank() } }
-              if (sheetTitles.isNotEmpty()) {
-                val ranges = sheetTitles.map { "'${it.replace("'", "''")}'" }
-                val batch = sheetsApi.batchGetValues(
-                  bearerToken = bearer,
-                  spreadsheetId = fileId,
-                  ranges = ranges,
-                  valueRenderOption = "FORMULA",
-                )
-                val worksheets = sheetTitles.mapIndexed { idx, tabTitle ->
-                  val rawRows = batch.valueRanges.getOrNull(idx)?.values.orEmpty()
-                  val targetCols = (rawRows.maxOfOrNull { it.size } ?: 1).coerceAtLeast(1)
-                  val targetRows = rawRows.size.coerceAtLeast(1)
-                  val normalizedRows = List(targetRows) { r ->
-                    val src = rawRows.getOrNull(r).orEmpty()
-                    List(targetCols) { c -> src.getOrElse(c) { "" } }
-                  }
-                  WorksheetData(name = tabTitle, rows = normalizedRows)
-                }
-                val model = SpreadsheetModel(
-                  sheets = worksheets,
-                  activeSheetIndex = 0,
-                  rows = worksheets.first().rows,
-                )
-                OfficeXmlCodec.writeXlsx(outFile, model)
-                meta.properties?.title?.takeIf { it.isNotBlank() }?.let { t ->
-                  if (t.endsWith(".xlsx", ignoreCase = true)) t else "$t.xlsx"
-                }
-              } else null
-            }.getOrNull()
-
-            if (outFile.exists() && outFile.length() > 0L) {
-              val id = "drive_$fileId"
-              val doc = OfficeDocument(
-                id = id,
-                title = sheetsTitle ?: parsed.title,
-                type = DocumentType.SHEET,
-                source = DocumentSource.SHARED_LINK,
-                uriOrUrl = parsed.url,
-                mimeType = DriveExcelDownloader.MIME_XLSX,
-                sizeBytes = outFile.length(),
-                lastModifiedMillis = System.currentTimeMillis(),
-                localOfflinePath = outFile.absolutePath,
-                driveFileId = fileId,
-                isSample = false,
-              )
-              if (saveToRecent) {
-                dao.upsertDocument(RecentDocumentEntity.fromModel(doc))
-              }
-              return@runCatching doc
-            }
-          }
           error(downloadOutcome.message)
         }
         is DriveExcelDownloadResult.Failure -> {
@@ -541,11 +490,12 @@ class DocumentRepository(
   }
 
   /**
-   * Re-downloads the latest version of a Google Drive / Google Sheets Excel document into cacheDir/drive_excel/.
+   * Re-downloads the latest read-only version of a Google Drive / Google Sheets Excel document into cacheDir/readonly_excel_cache/.
    */
   suspend fun refreshDriveExcelDocument(
     doc: OfficeDocument,
     accessToken: String?,
+    onTokenUnauthorized: (suspend (expiredToken: String) -> String?)? = null,
   ): Result<OfficeDocument> = withContext(Dispatchers.IO) {
     runCatching {
       val fileId = doc.driveFileId?.takeIf { it.isNotBlank() }
@@ -560,6 +510,7 @@ class DocumentRepository(
           knownMimeType = doc.mimeType,
           titleHint = doc.title,
           accessToken = accessToken,
+          onTokenUnauthorized = onTokenUnauthorized,
         )
       ) {
         is DriveExcelDownloadResult.Success -> {
@@ -680,48 +631,9 @@ class DocumentRepository(
     accessToken: String,
     doc: OfficeDocument,
     model: SpreadsheetModel,
-  ): Result<Int> = withContext(Dispatchers.IO) {
-    runCatching {
-      val spreadsheetId = doc.driveFileId?.takeIf { it.isNotBlank() }
-        ?: SharedLinkParser.parseSharedText(doc.uriOrUrl, doc.title)?.driveFileId
-        ?: error("Trang tính này chưa được liên kết với Google Sheet.")
-      val bearer = "Bearer $accessToken"
-      val meta = sheetsApi.getSpreadsheetMetadata(
-        bearerToken = bearer,
-        spreadsheetId = spreadsheetId,
-      )
-      val remoteSheetNames = meta.sheets.mapNotNull { it.properties?.title?.takeIf { t -> t.isNotBlank() } }
-      val valueRanges = model.sheets.mapIndexedNotNull { idx, sheet ->
-        val targetName = when {
-          sheet.name in remoteSheetNames -> sheet.name
-          idx < remoteSheetNames.size -> remoteSheetNames[idx]
-          else -> return@mapIndexedNotNull null
-        }
-        val maxCol = sheet.rows.maxOfOrNull { it.size }?.coerceAtLeast(1) ?: 1
-        val maxRow = sheet.rows.size.coerceAtLeast(1)
-        val endColLetter = FormulaEvaluator.colIndexToLetter(maxCol - 1)
-        val escaped = targetName.replace("'", "''")
-        ValueRangeDto(
-          range = "'$escaped'!A1:${endColLetter}$maxRow",
-          majorDimension = "ROWS",
-          values = sheet.rows,
-        )
-      }
-      if (valueRanges.isEmpty()) {
-        error("Không tìm thấy trang tính phù hợp để đồng bộ.")
-      }
-      val resp = sheetsApi.batchUpdateValues(
-        bearerToken = bearer,
-        spreadsheetId = spreadsheetId,
-        request = BatchUpdateValuesRequest(
-          valueInputOption = "USER_ENTERED",
-          data = valueRanges,
-        ),
-      )
-      prefsDataStore.updateLastSyncMillis(System.currentTimeMillis())
-      resp.totalUpdatedCells ?: 0
-    }
-  }
+  ): Result<Int> = Result.failure(
+    IllegalStateException("Trình đọc Excel hoạt động ở chế độ chỉ đọc an toàn — tuyệt đối không sửa đổi dữ liệu Google Sheets gốc.")
+  )
 
   private fun isZipMagic(bytes: ByteArray): Boolean =
     bytes.size >= 4 && bytes[0] == 0x50.toByte() && bytes[1] == 0x4B.toByte()
@@ -739,11 +651,12 @@ class DocumentRepository(
   suspend fun downloadDriveFileForOffline(
     accessToken: String,
     doc: OfficeDocument,
+    onTokenUnauthorized: (suspend (expiredToken: String) -> String?)? = null,
   ): Result<OfficeDocument> = withContext(Dispatchers.IO) {
     runCatching {
       val fileId = doc.driveFileId ?: error("Tệp không có mã Google Drive hợp lệ.")
-      // For Excel & Google Sheets files, use DriveExcelDownloader (metadata-first export/alt=media,
-      // PK ZIP verification, and cacheDir/drive_excel/ storage) to avoid 403 fileNotDownloadable & HTML errors
+      // For Excel & Google Sheets files, use strictly read-only GET DriveExcelDownloader
+      // (metadata-first export/alt=media, PK ZIP verification, cacheDir/readonly_excel_cache/)
       if (doc.type == DocumentType.SHEET) {
         when (
           val dl = DriveExcelDownloader.downloadExcelFromDriveOrLink(
@@ -753,6 +666,7 @@ class DocumentRepository(
             knownMimeType = doc.mimeType,
             titleHint = doc.title,
             accessToken = accessToken,
+            onTokenUnauthorized = onTokenUnauthorized,
           )
         ) {
           is DriveExcelDownloadResult.Success -> {
@@ -938,19 +852,11 @@ class DocumentRepository(
   suspend fun renameDocument(
     doc: OfficeDocument,
     newTitle: String,
-    accessToken: String?,
+    @Suppress("UNUSED_PARAMETER") accessToken: String?,
   ) {
     val cleanTitle = newTitle.trim()
     if (cleanTitle.isEmpty()) return
-    if (doc.driveFileId != null && !accessToken.isNullOrBlank()) {
-      runCatching {
-        driveApi.renameFile(
-          bearerToken = "Bearer $accessToken",
-          fileId = doc.driveFileId,
-          request = UpdateDriveFileRequest(name = cleanTitle),
-        )
-      }
-    }
+    // Strictly local list display rename only — NEVER sends PATCH to modify original Google Drive files.
     dao.renameDocument(doc.id, cleanTitle)
   }
 

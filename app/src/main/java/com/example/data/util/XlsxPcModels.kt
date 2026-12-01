@@ -1,16 +1,15 @@
 package com.example.data.util
 
+import java.math.BigDecimal
+import java.math.RoundingMode
 import java.text.DecimalFormat
 import java.text.DecimalFormatSymbols
 import java.util.Calendar
 import java.util.Locale
 import java.util.TimeZone
-import kotlin.math.abs
-import kotlin.math.floor
-import kotlin.math.roundToLong
 
 /**
- * Pure-Kotlin OOXML Excel (.xlsx) data models for PC-layout rendering.
+ * Pure-Kotlin OOXML Excel (.xlsx) data models for read-only PC-layout rendering.
  * Zero Apache POI or java.awt.* dependencies.
  */
 data class XlsxBorderEdge(
@@ -47,6 +46,7 @@ data class XlsxCell(
   val rawValue: String = "",
   val isNumeric: Boolean = false,
   val styleIndex: Int = 0,
+  val isForceText: Boolean = false,
 )
 
 data class XlsxMergeRegion(
@@ -72,8 +72,9 @@ data class XlsxWorksheet(
   val hiddenCols: Set<Int> = emptySet(),
   val merges: List<XlsxMergeRegion> = emptyList(),
   val cellsByRow: Map<Int, Map<Int, XlsxCell>> = emptyMap(), // 0-based row -> (0-based col -> cell)
-  val defaultColWidthPx: Int = 88,
+  val defaultColWidthPx: Int = 64,
   val defaultRowHeightPx: Int = 24,
+  val xmlEntryPath: String? = null,
 )
 
 data class XlsxWorkbookDocument(
@@ -81,6 +82,7 @@ data class XlsxWorkbookDocument(
   val sheets: List<XlsxWorksheet>,
   val styles: List<XlsxCellStyle>,
   val isDate1904: Boolean = false,
+  val originalStyleCount: Int = styles.size,
 )
 
 sealed interface XlsxParseResult {
@@ -91,8 +93,10 @@ sealed interface XlsxParseResult {
 }
 
 /**
- * Excel Number, Date (1900 & 1904 serial systems), Time, Percentage, and Thousand-Separator formatter.
- * Example: 46357 (1900 date system) -> 01/12/2026.
+ * Exact BigDecimal-based Excel Number, Date (1900 & 1904 pure-calendar systems), Time,
+ * Percentage, Currency, and Thousand-Separator formatter.
+ * - Preserves exact digits on General format without float rounding or 1.23E+11 scientific drift.
+ * - Never loses precision on large integers or multi-decimal financial figures.
  */
 object XlsxNumberFormatter {
   private val builtInFormats: Map<Int, String> = mapOf(
@@ -101,6 +105,10 @@ object XlsxNumberFormatter {
     2 to "0.00",
     3 to "#,##0",
     4 to "#,##0.00",
+    5 to "#,##0;(#,##0)",
+    6 to "#,##0;(#,##0)",
+    7 to "#,##0.00;(#,##0.00)",
+    8 to "#,##0.00;(#,##0.00)",
     9 to "0%",
     10 to "0.00%",
     11 to "0.00E+00",
@@ -125,14 +133,22 @@ object XlsxNumberFormatter {
     49 to "@",
   )
 
+  private val HUNDRED = BigDecimal("100")
+  private val SECONDS_PER_DAY = BigDecimal("86400")
+
+  fun parseExactBigDecimalOrNull(raw: String): BigDecimal? {
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return null
+    return runCatching { BigDecimal(trimmed) }.getOrNull()
+  }
+
   fun formatNumericCell(
     raw: String,
     numFmtId: Int,
     customFormatCode: String?,
     isDate1904: Boolean = false,
   ): String {
-    val value = raw.trim().toDoubleOrNull() ?: return raw
-    if (value.isNaN() || value.isInfinite()) return raw
+    val bd = parseExactBigDecimalOrNull(raw) ?: return raw
 
     val rawCode = customFormatCode?.takeIf { it.isNotBlank() }
       ?: builtInFormats[numFmtId]
@@ -140,38 +156,47 @@ object XlsxNumberFormatter {
 
     // Excel format codes can have up to 4 sections: positive;negative;zero;text
     val sections = splitFormatSections(rawCode)
+    val sign = bd.signum()
     val chosenSection = when {
-      value > 0.0 -> sections.getOrElse(0) { rawCode }
-      value < 0.0 -> sections.getOrElse(1) { sections.getOrElse(0) { rawCode } }
+      sign > 0 -> sections.getOrElse(0) { rawCode }
+      sign < 0 -> sections.getOrElse(1) { sections.getOrElse(0) { rawCode } }
       else -> sections.getOrElse(2) { sections.getOrElse(0) { rawCode } }
     }
-    val useAbsForNegative = value < 0.0 && sections.size >= 2
+    val useAbsForNegative = sign < 0 && sections.size >= 2
 
     val cleaned = stripColorAndLocaleTokens(chosenSection)
     if (cleaned.equals("General", ignoreCase = true) || cleaned == "@" || cleaned.isBlank()) {
-      return formatGeneralNumber(value)
+      return formatGeneralNumber(bd)
     }
 
     // 1. Date / Time detection (standard numFmtIds 14..22, 45..47, or format containing y/d/m/h/s)
     if (isDateOrTimeFormat(numFmtId, cleaned)) {
-      return formatExcelSerialDateTime(value, cleaned, isDate1904)
+      return formatExcelSerialDateTime(bd, cleaned, isDate1904)
     }
 
-    // 2. Percentage formatting (e.g., 0%, 0.0%, 0.00%)
+    // 2. Explicit scientific notation format only when format code explicitly asks for E+/E-
+    val unquotedLower = cleaned.replace(Regex("\"[^\"]*\""), "").lowercase(Locale.US)
+    if (unquotedLower.contains("e+") || unquotedLower.contains("e-")) {
+      val decimals = countDecimalPlaces(cleaned)
+      val sciPattern = if (decimals > 0) "0.${"0".repeat(decimals)}E00" else "0E00"
+      return formatWithPattern(if (useAbsForNegative) bd.abs() else bd, sciPattern)
+    }
+
+    // 3. Percentage formatting (e.g., 0%, 0.0%, 0.00%)
     if (cleaned.contains('%')) {
       val decimals = countDecimalPlaces(cleaned)
-      val pctValue = (if (useAbsForNegative) abs(value) else value) * 100.0
+      val pctValue = (if (useAbsForNegative) bd.abs() else bd).multiply(HUNDRED)
       val pattern = buildDecimalPattern(decimals, useGrouping = cleaned.contains(','))
       val formatted = formatWithPattern(pctValue, pattern)
       return applyNegativeParensIfNeeded(
         formatted = "$formatted%",
         section = cleaned,
-        isNegative = value < 0.0 && useAbsForNegative,
+        isNegative = sign < 0 && useAbsForNegative,
       )
     }
 
-    // 3. Number / Currency / Thousand-separator formatting (#,##0, #,##0.00, 0.0, etc.)
-    val numericVal = if (useAbsForNegative) abs(value) else value
+    // 4. Number / Currency / Thousand-separator formatting (#,##0, #,##0.00, 0.0, ₫, $, etc.)
+    val numericVal = if (useAbsForNegative) bd.abs() else bd
     val hasGrouping = cleaned.contains(',') && !cleaned.endsWith(',')
     val decimals = countDecimalPlaces(cleaned)
     val currencyPrefix = extractCurrencyPrefix(chosenSection)
@@ -182,13 +207,12 @@ object XlsxNumberFormatter {
     return applyNegativeParensIfNeeded(
       formatted = withCurrency,
       section = cleaned,
-      isNegative = value < 0.0 && useAbsForNegative,
+      isNegative = sign < 0 && useAbsForNegative,
     )
   }
 
   fun isDateOrTimeFormat(numFmtId: Int, cleanedFormat: String): Boolean {
     if (numFmtId in 14..22 || numFmtId in 45..47) return true
-    // Strip quoted literals before checking date tokens
     val unquoted = cleanedFormat.replace(Regex("\"[^\"]*\""), "").replace(Regex("\\\\."), "")
     val lower = unquoted.lowercase(Locale.US)
     if (lower.contains("e+") || lower.contains("e-") || lower.contains("%")) return false
@@ -199,41 +223,66 @@ object XlsxNumberFormatter {
     return hasDateToken || hasTimeToken
   }
 
+  /**
+   * Pure UTC calendar conversion from Excel serial number (1900 leap-year-bug aware and 1904).
+   * Immune to device timezone offsets.
+   */
   fun formatExcelSerialDateTime(
-    serial: Double,
+    serial: BigDecimal,
     formatCode: String,
     isDate1904: Boolean = false,
   ): String {
     val unquoted = formatCode.replace(Regex("\"[^\"]*\""), "").replace(Regex("\\\\."), "")
     val lower = unquoted.lowercase(Locale.US)
 
-    val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"), Locale.US).apply {
-      clear()
-      if (isDate1904) {
-        set(1904, Calendar.JANUARY, 1, 0, 0, 0)
-      } else {
-        // Excel 1900 date system: serial 1 = 1900-01-01; Excel mistakenly treats 1900 as a leap year
-        // (serial 60 = 1900-02-29), so for serial >= 60 base is 1899-12-30; for serial < 60 base is 1899-12-31.
-        if (serial >= 60.0) {
-          set(1899, Calendar.DECEMBER, 30, 0, 0, 0)
+    val wholeDaysBd = serial.setScale(0, RoundingMode.FLOOR)
+    val wholeDays = wholeDaysBd.toInt()
+    val fracDay = serial.subtract(wholeDaysBd)
+      .coerceAtLeast(BigDecimal.ZERO)
+      .coerceAtMost(BigDecimal("0.99999999"))
+    val totalSeconds = fracDay.multiply(SECONDS_PER_DAY)
+      .setScale(0, RoundingMode.HALF_UP)
+      .toInt()
+
+    // Special Excel 1900 leap-year bug date: serial 60 is literally 29/02/1900 in Excel
+    val day: Int
+    val month: Int
+    val year: Int
+    val hour24: Int
+    val minute: Int
+    val second: Int
+
+    if (!isDate1904 && wholeDays == 60) {
+      year = 1900
+      month = 2
+      day = 29
+      val clampedSec = totalSeconds.coerceIn(0, 86399)
+      hour24 = clampedSec / 3600
+      minute = (clampedSec % 3600) / 60
+      second = clampedSec % 60
+    } else {
+      val cal = Calendar.getInstance(TimeZone.getTimeZone("UTC"), Locale.US).apply {
+        clear()
+        if (isDate1904) {
+          set(1904, Calendar.JANUARY, 1, 0, 0, 0)
         } else {
-          set(1899, Calendar.DECEMBER, 31, 0, 0, 0)
+          // 1900 system: serial 1 = 1900-01-01; for serial >= 60 base is 1899-12-30; for serial < 60 base is 1899-12-31
+          if (wholeDays >= 60) {
+            set(1899, Calendar.DECEMBER, 30, 0, 0, 0)
+          } else {
+            set(1899, Calendar.DECEMBER, 31, 0, 0, 0)
+          }
         }
+        add(Calendar.DAY_OF_YEAR, wholeDays)
+        add(Calendar.SECOND, totalSeconds)
       }
+      day = cal.get(Calendar.DAY_OF_MONTH)
+      month = cal.get(Calendar.MONTH) + 1
+      year = cal.get(Calendar.YEAR)
+      hour24 = cal.get(Calendar.HOUR_OF_DAY)
+      minute = cal.get(Calendar.MINUTE)
+      second = cal.get(Calendar.SECOND)
     }
-
-    val wholeDays = floor(serial).toInt()
-    val fracDay = (serial - wholeDays).coerceIn(0.0, 0.9999999)
-    val totalSeconds = (fracDay * 86400.0).roundToLong().toInt()
-    cal.add(Calendar.DAY_OF_YEAR, wholeDays)
-    cal.add(Calendar.SECOND, totalSeconds)
-
-    val day = cal.get(Calendar.DAY_OF_MONTH)
-    val month = cal.get(Calendar.MONTH) + 1
-    val year = cal.get(Calendar.YEAR)
-    val hour24 = cal.get(Calendar.HOUR_OF_DAY)
-    val minute = cal.get(Calendar.MINUTE)
-    val second = cal.get(Calendar.SECOND)
 
     val hasDate = lower.contains("y") || lower.contains("d") ||
       (lower.contains("m") && !lower.contains("h") && !lower.contains(":"))
@@ -280,19 +329,14 @@ object XlsxNumberFormatter {
     }
   }
 
-  fun formatGeneralNumber(value: Double): String {
-    if (abs(value) < 1e-12) return "0"
-    val roundedLong = value.roundToLong()
-    if (abs(value - roundedLong.toDouble()) < 1e-9 && abs(value) < 1e15) {
-      return roundedLong.toString()
-    }
-    if (abs(value) >= 1e11 || (abs(value) > 0 && abs(value) < 1e-5)) {
-      return String.format(Locale.US, "%.4E", value)
-    }
-    val formatted = String.format(Locale.US, "%.6f", value)
-      .trimEnd('0')
-      .trimEnd('.')
-    return if (formatted == "-0") "0" else formatted
+  /**
+   * Preserves exact BigDecimal plain representation without scientific notation (no 1.23E+11)
+   * and without truncating/rounding decimal digits on General cells.
+   */
+  fun formatGeneralNumber(value: BigDecimal): String {
+    if (value.compareTo(BigDecimal.ZERO) == 0) return "0"
+    val plain = value.stripTrailingZeros().toPlainString()
+    return if (plain == "-0") "0" else plain
   }
 
   private fun splitFormatSections(code: String): List<String> {
@@ -336,7 +380,7 @@ object XlsxNumberFormatter {
         break
       }
     }
-    return count.coerceIn(0, 6)
+    return count.coerceIn(0, 12)
   }
 
   private fun buildDecimalPattern(decimals: Int, useGrouping: Boolean): String {
@@ -344,9 +388,11 @@ object XlsxNumberFormatter {
     return if (decimals > 0) "$intPart.${"0".repeat(decimals)}" else intPart
   }
 
-  private fun formatWithPattern(value: Double, pattern: String): String {
+  private fun formatWithPattern(value: BigDecimal, pattern: String): String {
     val symbols = DecimalFormatSymbols(Locale.US)
-    val df = DecimalFormat(pattern, symbols)
+    val df = DecimalFormat(pattern, symbols).apply {
+      roundingMode = RoundingMode.HALF_UP
+    }
     return df.format(value)
   }
 

@@ -12,8 +12,14 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.tween
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.key
@@ -25,6 +31,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.viewinterop.AndroidView
+import kotlinx.coroutines.delay
 import com.example.data.util.PptxDeckDocument
 import com.example.data.util.PptxHtmlRenderer
 import com.example.data.util.PptxSlideshowHtmlRenderer
@@ -116,6 +123,26 @@ fun PptxSlideshowWebViewStage(
   val latestOnEndOfShow by rememberUpdatedState(onEndOfShow)
   val latestOnExitRequested by rememberUpdatedState(onExitRequested)
 
+  var useNativeFallback by remember(deck.cacheDirPath) {
+    mutableStateOf(WebViewSafety.shouldPreferNativeFallback())
+  }
+
+  if (useNativeFallback) {
+    PptxNativeComposeSlideshowFallback(
+      deck = deck,
+      initialSlideIndex = initialSlideIndex,
+      nextSignal = nextSignal,
+      prevSignal = prevSignal,
+      jumpSlideSignal = jumpSlideSignal,
+      toggleAutoPlaySignal = toggleAutoPlaySignal,
+      modifier = modifier,
+      onStateChanged = latestOnStateChanged,
+      onToggleHud = latestOnToggleHud,
+      onEndOfShow = latestOnEndOfShow,
+    )
+    return
+  }
+
   val slideshowHtml = remember(deck, initialSlideIndex) {
     PptxSlideshowHtmlRenderer.renderSlideshowDocument(
       deck = deck,
@@ -131,57 +158,6 @@ fun PptxSlideshowWebViewStage(
   var webViewInstanceKey by remember(deck.cacheDirPath) { mutableIntStateOf(0) }
   var useSoftwareLayer by remember(deck.cacheDirPath) {
     mutableStateOf(WebViewSafety.shouldUseSoftwareLayer(context))
-  }
-  var useNativeFallback by remember(deck.cacheDirPath) {
-    mutableStateOf(WebViewSafety.shouldPreferNativeFallback())
-  }
-  var fallbackSlideIndex by remember(initialSlideIndex) { mutableIntStateOf(initialSlideIndex) }
-  var fallbackTransitionDir by remember(initialSlideIndex) { mutableIntStateOf(0) }
-
-  if (useNativeFallback) {
-    val safeIdx = fallbackSlideIndex.coerceIn(0, (deck.slides.size - 1).coerceAtLeast(0))
-    PptxWebViewStage(
-      deck = deck,
-      slideIndex = safeIdx,
-      isSlideshow = true,
-      stageBackgroundHex = "#000000",
-      transitionDirection = fallbackTransitionDir,
-      modifier = modifier,
-      onSwipeNext = {
-        if (safeIdx < deck.slides.lastIndex) {
-          fallbackTransitionDir = 1
-          fallbackSlideIndex = safeIdx + 1
-          latestOnStateChanged(SlideshowPlaybackState(slideIndex = fallbackSlideIndex))
-        } else {
-          latestOnEndOfShow()
-        }
-      },
-      onSwipePrev = {
-        if (safeIdx > 0) {
-          fallbackTransitionDir = -1
-          fallbackSlideIndex = safeIdx - 1
-          latestOnStateChanged(SlideshowPlaybackState(slideIndex = fallbackSlideIndex))
-        }
-      },
-      onTapLeft = {
-        if (safeIdx > 0) {
-          fallbackTransitionDir = -1
-          fallbackSlideIndex = safeIdx - 1
-          latestOnStateChanged(SlideshowPlaybackState(slideIndex = fallbackSlideIndex))
-        }
-      },
-      onTapRight = {
-        if (safeIdx < deck.slides.lastIndex) {
-          fallbackTransitionDir = 1
-          fallbackSlideIndex = safeIdx + 1
-          latestOnStateChanged(SlideshowPlaybackState(slideIndex = fallbackSlideIndex))
-        } else {
-          latestOnEndOfShow()
-        }
-      },
-      onTapCenter = { latestOnToggleHud() },
-    )
-    return
   }
 
   LaunchedEffect(nextSignal) {
@@ -217,13 +193,7 @@ fun PptxSlideshowWebViewStage(
     }
   }
 
-  DisposableEffect(Unit) {
-    onDispose {
-      runCatching {
-        webViewRef?.evaluateJavascript("window.cleanupSlideshow && window.cleanupSlideshow();", null)
-      }
-    }
-  }
+  // Cleanup handled cleanly in AndroidView.onRelease via WebViewSafety.safeDestroyWebView
 
   key(webViewInstanceKey) {
     AndroidView(
@@ -308,18 +278,12 @@ fun PptxSlideshowWebViewStage(
               view: WebView?,
               detail: RenderProcessGoneDetail?,
             ): Boolean {
-              val wasSoftware = useSoftwareLayer
               WebViewSafety.recordRendererCrash()
               view?.let { deadView ->
                 if (webViewRef === deadView) webViewRef = null
                 WebViewSafety.safeDestroyWebView(deadView, jsBridgeName = "AndroidBridge", rendererAlreadyGone = true)
               }
-              if (wasSoftware || WebViewSafety.shouldPreferNativeFallback()) {
-                useNativeFallback = true
-              } else {
-                useSoftwareLayer = true
-                webViewInstanceKey += 1
-              }
+              useNativeFallback = true
               return true
             }
           }
@@ -330,10 +294,169 @@ fun PptxSlideshowWebViewStage(
       },
       update = { /* Persistent stage driven imperatively by JS signals */ },
       onRelease = { wv ->
-        runCatching { wv.evaluateJavascript("window.cleanupSlideshow && window.cleanupSlideshow();", null) }
         if (webViewRef === wv) webViewRef = null
         WebViewSafety.safeDestroyWebView(wv, jsBridgeName = "AndroidBridge", rendererAlreadyGone = false)
       },
+    )
+  }
+}
+
+@Composable
+private fun PptxNativeComposeSlideshowFallback(
+  deck: PptxDeckDocument,
+  initialSlideIndex: Int,
+  nextSignal: Int,
+  prevSignal: Int,
+  jumpSlideSignal: Pair<Int, Int>,
+  toggleAutoPlaySignal: Int,
+  modifier: Modifier = Modifier,
+  onStateChanged: (SlideshowPlaybackState) -> Unit,
+  onToggleHud: () -> Unit,
+  onEndOfShow: () -> Unit,
+) {
+  if (deck.slides.isEmpty()) return
+  val maxIdx = deck.slides.lastIndex
+  var currentSlideIdx by remember(deck.cacheDirPath, initialSlideIndex) {
+    mutableIntStateOf(initialSlideIndex.coerceIn(0, maxIdx))
+  }
+  var animStep by remember(deck.cacheDirPath, initialSlideIndex) { mutableIntStateOf(0) }
+  var transitionDir by remember { mutableIntStateOf(1) }
+  var isAutoPlaying by remember { mutableStateOf(true) }
+
+  val currentSlide = deck.slides[currentSlideIdx.coerceIn(0, maxIdx)]
+  val totalAnimSteps = currentSlide.timeline.mainSteps.size
+  val hasAdvTm = (currentSlide.transition.advTmMs ?: 0) > 0
+
+  fun reportState(sIdx: Int, step: Int, autoPlay: Boolean) {
+    val sl = deck.slides.getOrNull(sIdx)
+    onStateChanged(
+      SlideshowPlaybackState(
+        slideIndex = sIdx,
+        animStep = step,
+        animTotal = sl?.timeline?.mainSteps?.size ?: 0,
+        hasAdvTm = (sl?.transition?.advTmMs ?: 0) > 0,
+        isAutoPlaying = autoPlay,
+      ),
+    )
+  }
+
+  fun stepForward() {
+    if (animStep < totalAnimSteps) {
+      animStep += 1
+      reportState(currentSlideIdx, animStep, isAutoPlaying)
+    } else if (currentSlideIdx < maxIdx) {
+      transitionDir = 1
+      currentSlideIdx += 1
+      animStep = 0
+      reportState(currentSlideIdx, 0, isAutoPlaying)
+    } else {
+      onEndOfShow()
+    }
+  }
+
+  fun stepBackward() {
+    if (animStep > 0) {
+      animStep -= 1
+      reportState(currentSlideIdx, animStep, isAutoPlaying)
+    } else if (currentSlideIdx > 0) {
+      transitionDir = -1
+      currentSlideIdx -= 1
+      val prevTotal = deck.slides[currentSlideIdx].timeline.mainSteps.size
+      animStep = prevTotal
+      reportState(currentSlideIdx, prevTotal, isAutoPlaying)
+    }
+  }
+
+  LaunchedEffect(deck.cacheDirPath, initialSlideIndex) {
+    reportState(currentSlideIdx, animStep, isAutoPlaying)
+  }
+
+  LaunchedEffect(nextSignal) {
+    if (nextSignal > 0) stepForward()
+  }
+
+  LaunchedEffect(prevSignal) {
+    if (prevSignal > 0) stepBackward()
+  }
+
+  LaunchedEffect(jumpSlideSignal) {
+    val (sig, destIdx) = jumpSlideSignal
+    if (sig > 0) {
+      val clamped = destIdx.coerceIn(0, maxIdx)
+      transitionDir = if (clamped >= currentSlideIdx) 1 else -1
+      currentSlideIdx = clamped
+      animStep = 0
+      reportState(clamped, 0, isAutoPlaying)
+    }
+  }
+
+  LaunchedEffect(toggleAutoPlaySignal) {
+    if (toggleAutoPlaySignal > 0) {
+      isAutoPlaying = !isAutoPlaying
+      reportState(currentSlideIdx, animStep, isAutoPlaying)
+    }
+  }
+
+  // Respect original slide auto-advance timing (advTmMs) when enabled
+  LaunchedEffect(currentSlideIdx, animStep, isAutoPlaying) {
+    val advMs = currentSlide.transition.advTmMs
+    if (isAutoPlaying && advMs != null && advMs > 0) {
+      delay(advMs.toLong().coerceIn(500L, 60_000L))
+      stepForward()
+    }
+  }
+
+  // Compute hidden shapes for pending entrance animations & completed exit animations
+  val hiddenSpids = remember(currentSlide, animStep) {
+    val hidden = HashSet<String>()
+    val steps = currentSlide.timeline.mainSteps
+    // Shapes whose first entrance happens in a future step start hidden
+    for (sIdx in animStep until steps.size) {
+      for (eff in steps[sIdx].effects) {
+        if (eff.presetClass == "entr" && eff.spid.isNotEmpty()) {
+          hidden.add(eff.spid)
+        }
+      }
+    }
+    // Shapes already shown by earlier entrance steps stay visible unless exited
+    for (sIdx in 0 until animStep.coerceAtMost(steps.size)) {
+      for (eff in steps[sIdx].effects) {
+        if (eff.presetClass == "entr") hidden.remove(eff.spid)
+        if (eff.presetClass == "exit" && eff.spid.isNotEmpty()) hidden.add(eff.spid)
+      }
+    }
+    hidden
+  }
+
+  AnimatedContent(
+    targetState = currentSlideIdx,
+    transitionSpec = {
+      val dur = currentSlide.transition.durationMs.coerceIn(150, 700)
+      if (transitionDir >= 0) {
+        (fadeIn(tween(dur)) + slideInHorizontally(tween(dur)) { it / 6 }) togetherWith
+          (fadeOut(tween(dur)) + slideOutHorizontally(tween(dur)) { -it / 6 })
+      } else {
+        (fadeIn(tween(dur)) + slideInHorizontally(tween(dur)) { -it / 6 }) togetherWith
+          (fadeOut(tween(dur)) + slideOutHorizontally(tween(dur)) { it / 6 })
+      }
+    },
+    label = "pptx_native_slideshow",
+  ) { slideIdx ->
+    val sl = deck.slides[slideIdx.coerceIn(0, maxIdx)]
+    PptxNativeComposeFallbackStage(
+      deck = deck,
+      slide = sl,
+      isSlideshow = true,
+      stageBackgroundHex = "#000000",
+      resetZoomSignal = 0,
+      modifier = modifier,
+      hiddenSpids = if (slideIdx == currentSlideIdx) hiddenSpids else emptySet(),
+      onSwipeNext = { stepForward() },
+      onSwipePrev = { stepBackward() },
+      onTapLeft = { stepBackward() },
+      onTapRight = { stepForward() },
+      onTapCenter = { onToggleHud() },
+      onZoomChanged = {},
     )
   }
 }

@@ -29,6 +29,7 @@ import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.PersonAddAlt1
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Security
+import androidx.compose.material.icons.rounded.SwapHoriz
 import androidx.compose.material.icons.rounded.VerifiedUser
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -115,9 +116,12 @@ fun AccountManagementDialog(
   onFallbackSignIn: () -> Unit,
   onAuthorizeDrive: () -> Unit,
   onOpenAddGoogleAccount: () -> Unit,
+  onSwitchAccount: () -> Unit = {},
   onSignOut: () -> Unit,
   onDismiss: () -> Unit,
 ) {
+  var confirmAction by remember { mutableStateOf<String?>(null) }
+
   AlertDialog(
     onDismissRequest = onDismiss,
     title = { Text("Quản lý tài khoản", style = MaterialTheme.typography.titleLarge) },
@@ -125,7 +129,7 @@ fun AccountManagementDialog(
       Column(verticalArrangement = Arrangement.spacedBy(12.dp)) {
         if (account == null) {
           Text(
-            text = "Đăng nhập bằng tài khoản Google để xem, tạo và tải tệp Google Drive trực tiếp trong Edu Office.",
+            text = "Đăng nhập một lần bằng tài khoản Google để xem và tải bản đọc tệp Google Drive / Google Sheets trong Edu Office. Phiên đăng nhập sẽ được ghi nhớ lâu dài.",
             style = MaterialTheme.typography.bodyMedium,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
           )
@@ -162,14 +166,30 @@ fun AccountManagementDialog(
               Spacer(modifier = Modifier.width(8.dp))
               Text(
                 text = if (account.hasDriveAccess) {
-                  "Đã đăng nhập Gmail & kết nối Google Drive + Sheets"
+                  "Đã ghi nhớ đăng nhập & kết nối chỉ đọc Google Drive (tự động duy trì)"
                 } else {
-                  "Đã đăng nhập Gmail thành công. Nhấn \"Kết nối Drive\" khi cần đồng bộ tệp Drive & Google Sheets."
+                  "Đã ghi nhớ tài khoản Gmail. Nhấn \"Kết nối Drive\" để cấp quyền chỉ đọc Google Drive."
                 },
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onPrimaryContainer,
               )
             }
+          }
+
+          OutlinedButton(
+            onClick = { confirmAction = "switch" },
+            enabled = !isBusy,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("dialog_switch_google_account_button"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.SwapHoriz,
+              contentDescription = null,
+              modifier = Modifier.size(18.dp),
+            )
+            Spacer(modifier = Modifier.width(8.dp))
+            Text("Đổi tài khoản Google")
           }
         }
 
@@ -240,7 +260,7 @@ fun AccountManagementDialog(
           color = MaterialTheme.colorScheme.surfaceVariant,
         ) {
           Text(
-            text = "Quyền riêng tư: Edu Office sử dụng quyền drive.file và spreadsheets để mở, chỉnh sửa và đồng bộ tài liệu trực tiếp giữa Google Drive / Google Sheets và ứng dụng.",
+            text = "Bảo vệ dữ liệu tuyệt đối: Edu Office chỉ sử dụng quyền chỉ đọc Google Drive (drive.readonly) và không bao giờ sửa đổi, ghi đè hay xóa tệp gốc của bạn.",
             style = MaterialTheme.typography.bodySmall,
             color = MaterialTheme.colorScheme.onSurfaceVariant,
             modifier = Modifier.padding(10.dp),
@@ -281,11 +301,9 @@ fun AccountManagementDialog(
     dismissButton = {
       if (account != null) {
         OutlinedButton(
-          onClick = {
-            onSignOut()
-            onDismiss()
-          },
+          onClick = { confirmAction = "signout" },
           enabled = !isBusy,
+          modifier = Modifier.testTag("dialog_sign_out_button"),
         ) {
           Icon(
             Icons.AutoMirrored.Rounded.Logout,
@@ -302,6 +320,50 @@ fun AccountManagementDialog(
       }
     },
   )
+
+  confirmAction?.let { action ->
+    val isSwitch = action == "switch"
+    AlertDialog(
+      onDismissRequest = { confirmAction = null },
+      title = {
+        Text(
+          text = if (isSwitch) "Đổi tài khoản Google?" else "Xác nhận đăng xuất?",
+          style = MaterialTheme.typography.titleMedium,
+        )
+      },
+      text = {
+        Text(
+          text = if (isSwitch) {
+            "Bạn muốn đăng xuất khỏi tài khoản hiện tại (${account?.email.orEmpty()}) và chọn một tài khoản Google khác?"
+          } else {
+            "Edu Office chỉ xóa phiên đăng nhập khi bạn xác nhận. Bạn có chắc muốn đăng xuất khỏi ${account?.email.orEmpty()} không?"
+          },
+          style = MaterialTheme.typography.bodyMedium,
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            confirmAction = null
+            if (isSwitch) {
+              onSwitchAccount()
+            } else {
+              onSignOut()
+            }
+            onDismiss()
+          },
+          modifier = Modifier.testTag("dialog_confirm_account_action_button"),
+        ) {
+          Text(if (isSwitch) "Đổi tài khoản" else "Đăng xuất")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { confirmAction = null }) {
+          Text("Hủy")
+        }
+      },
+    )
+  }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -382,36 +444,27 @@ fun CreateDocumentSheet(
           verticalAlignment = Alignment.CenterVertically,
         ) {
           Icon(
-            imageVector = if (saveToDrive) Icons.Rounded.CloudQueue else Icons.Rounded.PhoneAndroid,
+            imageVector = Icons.Rounded.PhoneAndroid,
             contentDescription = null,
             tint = MaterialTheme.colorScheme.primary,
           )
           Spacer(modifier = Modifier.width(12.dp))
           Column(modifier = Modifier.weight(1f)) {
             Text(
-              text = if (saveToDrive) "Tạo trên Google Drive" else "Tạo tệp Office trên máy",
+              text = "Lưu cục bộ trên thiết bị",
               style = MaterialTheme.typography.titleSmall,
             )
             Text(
-              text = if (saveToDrive) {
-                "Sử dụng phạm vi drive.file an toàn"
-              } else {
-                when (selectedType) {
-                  DocumentType.DOC -> "Tạo tài liệu Word (.docx) đầy đủ công cụ"
-                  DocumentType.SHEET -> "Tạo trang tính Excel (.xlsx) giao diện PC, hỗ trợ công thức"
-                  DocumentType.SLIDE -> "Tạo bài Powerpoint (.pptx) chuẩn PC có Slide Show"
-                  else -> "Lưu cục bộ trên thiết bị"
-                }
+              text = when (selectedType) {
+                DocumentType.DOC -> "Tạo tài liệu Word (.docx) trên bộ nhớ máy"
+                DocumentType.SHEET -> "Tạo trang tính Excel (.xlsx) trên bộ nhớ máy (Google Drive luôn giữ chế độ chỉ đọc an toàn)"
+                DocumentType.SLIDE -> "Tạo bài Powerpoint (.pptx) chuẩn PC có Slide Show"
+                else -> "Lưu cục bộ trên thiết bị"
               },
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
-          Switch(
-            checked = saveToDrive,
-            onCheckedChange = { saveToDrive = it },
-            enabled = isGoogleSignedIn,
-          )
         }
       }
 
@@ -433,7 +486,7 @@ fun CreateDocumentSheet(
               DocumentType.SLIDE -> "Bài Powerpoint mới"
               else -> "Tài liệu mới"
             }
-            onCreate(title.ifBlank { fallbackName }, selectedType, saveToDrive && isGoogleSignedIn)
+            onCreate(title.ifBlank { fallbackName }, selectedType, false)
           },
           modifier = Modifier.testTag("create_doc_confirm_button"),
         ) {

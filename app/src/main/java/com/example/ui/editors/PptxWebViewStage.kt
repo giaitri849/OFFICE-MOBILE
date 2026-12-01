@@ -56,11 +56,14 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextDecoration
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -156,29 +159,13 @@ fun PptxWebViewStage(
   val latestZoomChanged by rememberUpdatedState(onZoomChanged)
 
   val slide = deck.slides.getOrNull(slideIndex) ?: return
-  val htmlContent = remember(deck, slideIndex, isSlideshow, stageBackgroundHex, transitionDirection) {
-    PptxHtmlRenderer.renderSlideDocument(
-      deck = deck,
-      slide = slide,
-      isSlideshow = isSlideshow,
-      stageBackgroundHex = stageBackgroundHex,
-      transitionDirection = transitionDirection,
-    )
-  }
-  val htmlRef = remember { AtomicReference(htmlContent) }
-  htmlRef.set(htmlContent)
 
-  var webViewRef by remember { mutableStateOf<WebView?>(null) }
-  var webViewInstanceKey by remember(deck.cacheDirPath) { mutableIntStateOf(0) }
-  var useSoftwareLayer by remember(deck.cacheDirPath) {
-    mutableStateOf(WebViewSafety.shouldUseSoftwareLayer(context))
-  }
   var useNativeFallback by remember(deck.cacheDirPath) {
     mutableStateOf(WebViewSafety.shouldPreferNativeFallback())
   }
 
-  // If Chromium's renderer crashes in software mode or repeatedly in this session, fall back seamlessly
-  // to an exact-ratio native Jetpack Compose PC-layout renderer so the slide is always visible.
+  // On virtualized/cloud emulators or after any Chromium renderer crash, render directly with our
+  // exact-ratio native Jetpack Compose PC-layout stage so zero Chromium crashes occur.
   if (useNativeFallback) {
     PptxNativeComposeFallbackStage(
       deck = deck,
@@ -195,6 +182,24 @@ fun PptxWebViewStage(
       onZoomChanged = latestZoomChanged,
     )
     return
+  }
+
+  val htmlContent = remember(deck, slideIndex, isSlideshow, stageBackgroundHex, transitionDirection) {
+    PptxHtmlRenderer.renderSlideDocument(
+      deck = deck,
+      slide = slide,
+      isSlideshow = isSlideshow,
+      stageBackgroundHex = stageBackgroundHex,
+      transitionDirection = transitionDirection,
+    )
+  }
+  val htmlRef = remember { AtomicReference(htmlContent) }
+  htmlRef.set(htmlContent)
+
+  var webViewRef by remember { mutableStateOf<WebView?>(null) }
+  var webViewInstanceKey by remember(deck.cacheDirPath) { mutableIntStateOf(0) }
+  var useSoftwareLayer by remember(deck.cacheDirPath) {
+    mutableStateOf(WebViewSafety.shouldUseSoftwareLayer(context))
   }
 
   LaunchedEffect(resetZoomSignal) {
@@ -296,18 +301,12 @@ fun PptxWebViewStage(
               view: WebView?,
               detail: RenderProcessGoneDetail?,
             ): Boolean {
-              val wasSoftware = useSoftwareLayer
               WebViewSafety.recordRendererCrash()
               view?.let { deadView ->
                 if (webViewRef === deadView) webViewRef = null
                 WebViewSafety.safeDestroyWebView(deadView, jsBridgeName = "AndroidBridge", rendererAlreadyGone = true)
               }
-              if (wasSoftware || WebViewSafety.shouldPreferNativeFallback()) {
-                useNativeFallback = true
-              } else {
-                useSoftwareLayer = true
-                webViewInstanceKey += 1
-              }
+              useNativeFallback = true
               return true
             }
           }
@@ -337,13 +336,14 @@ fun PptxWebViewStage(
  * Chromium WebView renderer process crashes repeatedly.
  */
 @Composable
-private fun PptxNativeComposeFallbackStage(
+internal fun PptxNativeComposeFallbackStage(
   deck: PptxDeckDocument,
   slide: PptxSlidePage,
   isSlideshow: Boolean,
   stageBackgroundHex: String,
   resetZoomSignal: Int,
   modifier: Modifier = Modifier,
+  hiddenSpids: Set<String> = emptySet(),
   onSwipeNext: () -> Unit,
   onSwipePrev: () -> Unit,
   onTapLeft: () -> Unit,
@@ -477,6 +477,7 @@ private fun PptxNativeComposeFallbackStage(
 
         // Slide elements
         slide.elements.forEach { el ->
+          if (el.spid.isNotEmpty() && el.spid in hiddenSpids) return@forEach
           val xFrac = (el.xEmu.toFloat() / slideW).coerceIn(-0.2f, 1.1f)
           val yFrac = (el.yEmu.toFloat() / slideH).coerceIn(-0.2f, 1.1f)
           val wFrac = (el.cxEmu.toFloat() / slideW).coerceIn(0.01f, 1.2f)
@@ -526,19 +527,52 @@ private fun PptxNativeComposeFallbackStage(
                   },
                 ) {
                   el.paragraphs.forEach { p ->
-                    val text = p.runs.joinToString("") { if (it.isLineBreak) "\n" else it.text }
-                    val first = p.runs.firstOrNull()
-                    if (text.isNotEmpty() && first != null) {
+                    val hasText = p.runs.any { it.text.isNotEmpty() || it.isLineBreak }
+                    if (hasText) {
+                      val annotated = buildAnnotatedString {
+                        if (!p.bulletChar.isNullOrBlank()) {
+                          val first = p.runs.firstOrNull()
+                          withStyle(
+                            SpanStyle(
+                              color = parsePptxThumbColor(first?.colorHex ?: "#1F2937", Color(0xFF1F2937)),
+                              fontSize = ((first?.fontSizePt ?: 16f) * 1.33f * fontScale).coerceIn(6f, 44f).sp,
+                            ),
+                          ) {
+                            append("${p.bulletChar} ")
+                          }
+                        }
+                        p.runs.forEach { run ->
+                          if (run.isLineBreak) {
+                            append("\n")
+                          } else if (run.text.isNotEmpty()) {
+                            val decor = when {
+                              run.isUnderline && run.isStrike -> TextDecoration.combine(
+                                listOf(TextDecoration.Underline, TextDecoration.LineThrough),
+                              )
+                              run.isUnderline -> TextDecoration.Underline
+                              run.isStrike -> TextDecoration.LineThrough
+                              else -> TextDecoration.None
+                            }
+                            withStyle(
+                              SpanStyle(
+                                color = parsePptxThumbColor(run.colorHex, Color(0xFF1F2937)).copy(alpha = run.colorAlpha),
+                                fontSize = (run.fontSizePt * 1.33f * fontScale).coerceIn(6f, 44f).sp,
+                                fontWeight = if (run.isBold) FontWeight.Bold else FontWeight.Normal,
+                                fontStyle = if (run.isItalic) FontStyle.Italic else FontStyle.Normal,
+                                textDecoration = decor,
+                              ),
+                            ) {
+                              append(run.text)
+                            }
+                          }
+                        }
+                      }
                       Text(
-                        text = (p.bulletChar?.let { "$it " }.orEmpty()) + text,
-                        color = parsePptxThumbColor(first.colorHex, Color(0xFF1F2937)),
-                        fontSize = (first.fontSizePt * 1.33f * fontScale).coerceIn(6f, 44f).sp,
-                        fontWeight = if (first.isBold) FontWeight.Bold else FontWeight.Normal,
-                        fontStyle = if (first.isItalic) FontStyle.Italic else FontStyle.Normal,
-                        textDecoration = if (first.isUnderline) TextDecoration.Underline else TextDecoration.None,
+                        text = annotated,
                         textAlign = when (p.alignment) {
                           "center" -> TextAlign.Center
                           "right" -> TextAlign.End
+                          "justify" -> TextAlign.Justify
                           else -> TextAlign.Start
                         },
                         modifier = Modifier.fillMaxWidth(),

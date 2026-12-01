@@ -19,12 +19,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -41,16 +45,25 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.text.SpanStyle
+import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.BaselineShift
 import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import coil.compose.AsyncImage
 import com.example.data.util.DocxBlock
 import com.example.data.util.DocxParagraphBlock
 import com.example.data.util.DocxPcDocument
@@ -86,7 +99,8 @@ private class DocxJsBridge(
  * smooth horizontal left/right table swiping.
  * - Serves HTML & extracted local media files through shouldInterceptRequest (zero Binder IPC blowup,
  *   zero Base64 bloat, strict 403 block on external URLs/CDNs).
- * - Uses WebViewSafety software compositing & crash recovery to prevent Chromium renderer crashes.
+ * - Seamlessly uses a full-featured native Compose reflow renderer on virtualized emulators or after
+ *   any Chromium renderer crash.
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -109,6 +123,28 @@ fun DocxPcWebViewStage(
   val latestSearchStatus by rememberUpdatedState(onSearchStatus)
   val latestSearchQuery by rememberUpdatedState(searchQuery)
 
+  var useNativeFallback by remember(doc.title) {
+    mutableStateOf(WebViewSafety.shouldPreferNativeFallback())
+  }
+
+  if (useNativeFallback) {
+    DocxNativeComposeFallbackView(
+      doc = doc,
+      isDarkTheme = isDarkTheme,
+      zoomInSignal = zoomInSignal,
+      zoomOutSignal = zoomOutSignal,
+      resetZoomSignal = resetZoomSignal,
+      searchQuery = searchQuery,
+      searchNextSignal = searchNextSignal,
+      searchPrevSignal = searchPrevSignal,
+      jumpHeadingSignal = jumpHeadingSignal,
+      modifier = modifier,
+      onZoomChanged = latestZoomChanged,
+      onSearchStatus = latestSearchStatus,
+    )
+    return
+  }
+
   val htmlContent = remember(doc, isDarkTheme) {
     DocxPcHtmlRenderer.renderDocumentHtml(
       doc = doc,
@@ -126,21 +162,7 @@ fun DocxPcWebViewStage(
   var useSoftwareLayer by remember(doc.title) {
     mutableStateOf(WebViewSafety.shouldUseSoftwareLayer(context))
   }
-  var useNativeFallback by remember(doc.title) {
-    mutableStateOf(WebViewSafety.shouldPreferNativeFallback())
-  }
   var hadNonEmptySearch by remember(doc.title) { mutableStateOf(false) }
-
-  if (useNativeFallback) {
-    DocxNativeComposeFallbackView(
-      doc = doc,
-      searchQuery = searchQuery,
-      jumpHeadingSignal = jumpHeadingSignal,
-      modifier = modifier,
-    )
-    return
-  }
-
 
   LaunchedEffect(zoomInSignal) {
     if (zoomInSignal > 0) {
@@ -290,18 +312,13 @@ fun DocxPcWebViewStage(
               view: WebView?,
               detail: RenderProcessGoneDetail?,
             ): Boolean {
-              val wasSoftware = useSoftwareLayer
               WebViewSafety.recordRendererCrash()
               view?.let { deadView ->
                 if (webViewRef === deadView) webViewRef = null
                 WebViewSafety.safeDestroyWebView(deadView, jsBridgeName = "AndroidBridge", rendererAlreadyGone = true)
               }
-              if (wasSoftware || WebViewSafety.shouldPreferNativeFallback()) {
-                useNativeFallback = true
-              } else {
-                useSoftwareLayer = true
-                webViewInstanceKey += 1
-              }
+              // Switch immediately to native Compose Word renderer so no second crash occurs
+              useNativeFallback = true
               return true
             }
           }
@@ -367,68 +384,168 @@ private fun guessImageMimeType(fileName: String): String = when (fileName.substr
   else -> "application/octet-stream"
 }
 
+private fun extractBlockSearchableText(block: DocxBlock): String = when (block) {
+  is DocxParagraphBlock -> block.plainText()
+  is DocxTableBlock -> block.rows.joinToString("\n") { row ->
+    row.cells.joinToString(" ") { cell ->
+      cell.blocks.joinToString(" ") { b -> extractBlockSearchableText(b) }
+    }
+  }
+}
+
 /**
- * Pure-Compose fallback renderer used only if the Chromium WebView renderer repeatedly crashes.
+ * Full-featured pure-Compose autofit reflow Word (.docx) renderer.
+ * Preserves rich run formatting, embedded images, tables with borders/shading/colspan,
+ * headers/footers, zoom autofit scaling, heading jump, and search highlighting without WebView.
  */
 @Composable
 private fun DocxNativeComposeFallbackView(
   doc: DocxPcDocument,
+  isDarkTheme: Boolean,
+  zoomInSignal: Int,
+  zoomOutSignal: Int,
+  resetZoomSignal: Int,
   searchQuery: String,
+  searchNextSignal: Int,
+  searchPrevSignal: Int,
   jumpHeadingSignal: Pair<Int, String>,
   modifier: Modifier = Modifier,
+  onZoomChanged: (percent: Int) -> Unit,
+  onSearchStatus: (current: Int, total: Int) -> Unit,
 ) {
   val listState = rememberLazyListState()
+  var zoomPercent by remember(doc.title) { mutableIntStateOf(100) }
+  var activeHitIndex by remember(doc.title, searchQuery) { mutableIntStateOf(0) }
+  val headerOffset = if (doc.headers.isNotEmpty()) 1 else 0
+
+  LaunchedEffect(zoomInSignal) {
+    if (zoomInSignal > 0) {
+      zoomPercent = (zoomPercent + 15).coerceIn(60, 220)
+      onZoomChanged(zoomPercent)
+    }
+  }
+
+  LaunchedEffect(zoomOutSignal) {
+    if (zoomOutSignal > 0) {
+      zoomPercent = (zoomPercent - 15).coerceIn(60, 220)
+      onZoomChanged(zoomPercent)
+    }
+  }
+
+  LaunchedEffect(resetZoomSignal) {
+    if (resetZoomSignal > 0) {
+      zoomPercent = 100
+      onZoomChanged(100)
+    }
+  }
+
   val qLower = searchQuery.trim().lowercase(Locale.getDefault())
+  val matchingBlockIndices = remember(doc.blocks, qLower) {
+    if (qLower.isEmpty()) {
+      emptyList()
+    } else {
+      doc.blocks.mapIndexedNotNull { idx, blk ->
+        if (extractBlockSearchableText(blk).lowercase(Locale.getDefault()).contains(qLower)) idx else null
+      }
+    }
+  }
+
+  LaunchedEffect(matchingBlockIndices) {
+    if (matchingBlockIndices.isEmpty()) {
+      activeHitIndex = 0
+      onSearchStatus(0, 0)
+    } else {
+      activeHitIndex = 0
+      onSearchStatus(1, matchingBlockIndices.size)
+      listState.animateScrollToItem(matchingBlockIndices[0] + headerOffset)
+    }
+  }
+
+  LaunchedEffect(searchNextSignal) {
+    if (searchNextSignal > 0 && matchingBlockIndices.isNotEmpty()) {
+      activeHitIndex = (activeHitIndex + 1) % matchingBlockIndices.size
+      onSearchStatus(activeHitIndex + 1, matchingBlockIndices.size)
+      listState.animateScrollToItem(matchingBlockIndices[activeHitIndex] + headerOffset)
+    }
+  }
+
+  LaunchedEffect(searchPrevSignal) {
+    if (searchPrevSignal > 0 && matchingBlockIndices.isNotEmpty()) {
+      activeHitIndex = (activeHitIndex - 1 + matchingBlockIndices.size) % matchingBlockIndices.size
+      onSearchStatus(activeHitIndex + 1, matchingBlockIndices.size)
+      listState.animateScrollToItem(matchingBlockIndices[activeHitIndex] + headerOffset)
+    }
+  }
 
   LaunchedEffect(jumpHeadingSignal) {
     val (sig, anchorId) = jumpHeadingSignal
     if (sig > 0 && anchorId.isNotBlank()) {
       val idx = doc.blocks.indexOfFirst { it.id == anchorId }
       if (idx >= 0) {
-        listState.animateScrollToItem(idx)
+        listState.animateScrollToItem(idx + headerOffset)
       }
     }
   }
+
+  val activeBlockIdx = matchingBlockIndices.getOrNull(activeHitIndex)
+  val zoomFactor = zoomPercent / 100f
+  val paperBg = if (isDarkTheme) Color(0xFF0F172A) else Color.White
+  val defaultTextColor = if (isDarkTheme) Color(0xFFF1F5F9) else Color(0xFF111827)
+  val subtleTextColor = if (isDarkTheme) Color(0xFF94A3B8) else Color(0xFF64748B)
+  val dividerColor = if (isDarkTheme) Color(0xFF334155) else Color(0xFFE2E8F0)
 
   LazyColumn(
     state = listState,
     modifier = modifier
       .fillMaxSize()
-      .background(MaterialTheme.colorScheme.surface),
+      .background(paperBg),
     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-    verticalArrangement = Arrangement.spacedBy(8.dp),
+    verticalArrangement = Arrangement.spacedBy(6.dp),
   ) {
     if (doc.headers.isNotEmpty()) {
       item(key = "fallback_header") {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
           doc.headers.forEach { block ->
-            if (block is DocxParagraphBlock) {
+            if (block is DocxParagraphBlock && block.plainText().isNotBlank()) {
               Text(
                 text = block.plainText(),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = (11f * zoomFactor).coerceIn(9f, 20f).sp,
+                fontFamily = FontFamily.Serif,
+                color = subtleTextColor,
+                modifier = Modifier.fillMaxWidth(),
               )
             }
           }
-          HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+          HorizontalDivider(color = dividerColor, modifier = Modifier.padding(vertical = 4.dp))
         }
       }
     }
 
-    items(doc.blocks, key = { it.id }) { block ->
-      DocxFallbackBlockItem(block = block, queryLower = qLower)
+    itemsIndexed(doc.blocks, key = { _, b -> b.id }) { idx, block ->
+      DocxFallbackBlockItem(
+        block = block,
+        mediaCacheDirPath = doc.mediaCacheDirPath,
+        zoomFactor = zoomFactor,
+        isDarkTheme = isDarkTheme,
+        defaultTextColor = defaultTextColor,
+        dividerColor = dividerColor,
+        queryLower = qLower,
+        isActiveSearchBlock = activeBlockIdx == idx,
+      )
     }
 
     if (doc.footers.isNotEmpty()) {
       item(key = "fallback_footer") {
         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-          HorizontalDivider(modifier = Modifier.padding(vertical = 4.dp))
+          HorizontalDivider(color = dividerColor, modifier = Modifier.padding(vertical = 4.dp))
           doc.footers.forEach { block ->
-            if (block is DocxParagraphBlock) {
+            if (block is DocxParagraphBlock && block.plainText().isNotBlank()) {
               Text(
                 text = block.plainText(),
-                style = MaterialTheme.typography.labelSmall,
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                fontSize = (11f * zoomFactor).coerceIn(9f, 20f).sp,
+                fontFamily = FontFamily.Serif,
+                color = subtleTextColor,
+                modifier = Modifier.fillMaxWidth(),
               )
             }
           }
@@ -441,68 +558,269 @@ private fun DocxNativeComposeFallbackView(
 @Composable
 private fun DocxFallbackBlockItem(
   block: DocxBlock,
+  mediaCacheDirPath: String?,
+  zoomFactor: Float,
+  isDarkTheme: Boolean,
+  defaultTextColor: Color,
+  dividerColor: Color,
   queryLower: String,
+  isActiveSearchBlock: Boolean,
 ) {
   when (block) {
     is DocxParagraphBlock -> {
-      val text = block.plainText()
-      if (text.isBlank()) return
-      val isHit = queryLower.isNotEmpty() && text.lowercase(Locale.getDefault()).contains(queryLower)
-      val firstRun = block.runs.firstOrNull { it.text.isNotBlank() }
-      val fontSize = when (block.headingLevel) {
-        1 -> 20.sp
-        2 -> 17.sp
-        3 -> 15.sp
-        else -> (firstRun?.fontSizePt ?: 13f).coerceIn(11f, 24f).sp
-      }
-      val align = when (block.alignment) {
-        "center" -> TextAlign.Center
-        "right" -> TextAlign.End
-        "justify" -> TextAlign.Justify
-        else -> TextAlign.Start
-      }
-      Box(
-        modifier = Modifier
-          .fillMaxWidth()
-          .background(if (isHit) Color(0xFFFEF08A) else Color.Transparent, RoundedCornerShape(4.dp))
-          .padding(horizontal = if (isHit) 4.dp else 0.dp, vertical = 2.dp),
-      ) {
-        Text(
-          text = text,
-          fontSize = fontSize,
-          fontFamily = FontFamily.Serif,
-          fontWeight = if (block.headingLevel > 0 || firstRun?.isBold == true) FontWeight.Bold else FontWeight.Normal,
-          fontStyle = if (firstRun?.isItalic == true) FontStyle.Italic else FontStyle.Normal,
-          color = if (isHit) Color(0xFF111827) else MaterialTheme.colorScheme.onSurface,
-          textAlign = align,
-          modifier = Modifier.fillMaxWidth(),
+      val hasPageBreak = block.runs.any { it.isPageBreak }
+      val images = block.runs.mapNotNull { it.image }
+      val textContent = block.plainText()
+
+      if (hasPageBreak) {
+        HorizontalDivider(
+          color = dividerColor,
+          thickness = 1.dp,
+          modifier = Modifier.padding(vertical = 8.dp),
         )
       }
+
+      if (textContent.isNotBlank()) {
+        val align = when (block.alignment) {
+          "center" -> TextAlign.Center
+          "right" -> TextAlign.End
+          "justify" -> TextAlign.Justify
+          else -> TextAlign.Start
+        }
+        val indentStartDp = ((block.indentLeftPx * 0.45f) + (block.listLevel * 12f)).coerceIn(0f, 72f).dp
+        val indentEndDp = (block.indentRightPx * 0.45f).coerceIn(0f, 48f).dp
+        val spaceTopDp = (block.spaceBeforePx * 0.4f).coerceIn(0f, 18f).dp
+        val spaceBottomDp = (block.spaceAfterPx * 0.4f).coerceIn(0f, 18f).dp
+        val shadingBg = block.shadingHex?.let { parseDocxHexColor(it, Color.Transparent) } ?: Color.Transparent
+
+        val annotated = remember(block, zoomFactor, isDarkTheme, defaultTextColor, queryLower, isActiveSearchBlock) {
+          buildAnnotatedString {
+            if (!block.listMarker.isNullOrBlank()) {
+              val markerSize = (13f * zoomFactor).coerceIn(9f, 32f).sp
+              withStyle(SpanStyle(fontWeight = FontWeight.SemiBold, fontSize = markerSize, color = defaultTextColor)) {
+                append(block.listMarker)
+                append(" ")
+              }
+            }
+            for (run in block.runs) {
+              if (run.isLineBreak) {
+                append("\n")
+                continue
+              }
+              if (run.isTab) {
+                append("    ")
+                continue
+              }
+              if (run.text.isEmpty()) continue
+
+              val basePt = when (block.headingLevel) {
+                1 -> maxOf(run.fontSizePt, 19f)
+                2 -> maxOf(run.fontSizePt, 16.5f)
+                3 -> maxOf(run.fontSizePt, 14.5f)
+                else -> run.fontSizePt
+              }
+              val scaledSp = (basePt * 1.1f * zoomFactor).coerceIn(9f, 42f).sp
+              val runColor = run.colorHex?.let { hex ->
+                val parsed = parseDocxHexColor(hex, defaultTextColor)
+                // Avoid near-black text disappearing on dark theme
+                if (isDarkTheme && isVeryDarkColor(parsed)) defaultTextColor else parsed
+              } ?: defaultTextColor
+              val runBg = when {
+                !run.highlightHex.isNullOrBlank() -> parseDocxHexColor(run.highlightHex, Color.Transparent)
+                !run.shadingHex.isNullOrBlank() -> parseDocxHexColor(run.shadingHex, Color.Transparent)
+                else -> Color.Unspecified
+              }
+              val decor = when {
+                run.isUnderline && run.isStrike -> TextDecoration.combine(
+                  listOf(TextDecoration.Underline, TextDecoration.LineThrough),
+                )
+                run.isUnderline -> TextDecoration.Underline
+                run.isStrike -> TextDecoration.LineThrough
+                else -> TextDecoration.None
+              }
+              val baseline = when {
+                run.isSuperscript -> BaselineShift.Superscript
+                run.isSubscript -> BaselineShift.Subscript
+                else -> BaselineShift.None
+              }
+              val style = SpanStyle(
+                color = if (runBg != Color.Unspecified && runBg != Color.Transparent) Color(0xFF111827) else runColor,
+                background = runBg,
+                fontSize = if (run.isSuperscript || run.isSubscript) (basePt * 0.8f * zoomFactor).coerceIn(8f, 28f).sp else scaledSp,
+                fontWeight = if (block.headingLevel > 0 || run.isBold) FontWeight.Bold else FontWeight.Normal,
+                fontStyle = if (run.isItalic) FontStyle.Italic else FontStyle.Normal,
+                textDecoration = decor,
+                baselineShift = baseline,
+              )
+
+              if (queryLower.isEmpty()) {
+                withStyle(style) { append(run.text) }
+              } else {
+                val lowerText = run.text.lowercase(Locale.getDefault())
+                var cursor = 0
+                while (cursor < run.text.length) {
+                  val matchPos = lowerText.indexOf(queryLower, startIndex = cursor)
+                  if (matchPos < 0) {
+                    withStyle(style) { append(run.text.substring(cursor)) }
+                    break
+                  }
+                  if (matchPos > cursor) {
+                    withStyle(style) { append(run.text.substring(cursor, matchPos)) }
+                  }
+                  val matchEnd = (matchPos + queryLower.length).coerceAtMost(run.text.length)
+                  withStyle(
+                    style.copy(
+                      background = if (isActiveSearchBlock) Color(0xFFFB923C) else Color(0xFFFEF08A),
+                      color = Color(0xFF111827),
+                    ),
+                  ) {
+                    append(run.text.substring(matchPos, matchEnd))
+                  }
+                  cursor = matchEnd
+                }
+              }
+            }
+          }
+        }
+
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(start = indentStartDp, end = indentEndDp, top = spaceTopDp, bottom = spaceBottomDp)
+            .then(
+              if (shadingBg != Color.Transparent) {
+                Modifier
+                  .background(shadingBg, RoundedCornerShape(4.dp))
+                  .padding(horizontal = 8.dp, vertical = 4.dp)
+              } else {
+                Modifier
+              },
+            ),
+        ) {
+          Text(
+            text = annotated,
+            fontFamily = FontFamily.Serif,
+            textAlign = align,
+            lineHeight = (19f * block.lineHeightMultiple.coerceIn(1.0f, 2.0f) * zoomFactor).coerceIn(14f, 52f).sp,
+            modifier = Modifier.fillMaxWidth(),
+          )
+          if (block.borderBottom != null && !block.borderBottom.isNone) {
+            Spacer(modifier = Modifier.height(4.dp))
+            HorizontalDivider(
+              thickness = block.borderBottom.widthPx.coerceIn(0.8f, 3f).dp,
+              color = parseDocxHexColor(block.borderBottom.colorHex, dividerColor),
+            )
+          }
+        }
+      }
+
+      // Render embedded images cleanly with autofit width
+      if (images.isNotEmpty() && !mediaCacheDirPath.isNullOrBlank()) {
+        val align = when (block.alignment) {
+          "center" -> Alignment.CenterHorizontally
+          "right" -> Alignment.End
+          else -> Alignment.Start
+        }
+        Column(
+          modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 4.dp),
+          horizontalAlignment = align,
+          verticalArrangement = Arrangement.spacedBy(6.dp),
+        ) {
+          images.forEach { img ->
+            val file = remember(mediaCacheDirPath, img.mediaFileName) {
+              File(mediaCacheDirPath, img.mediaFileName)
+            }
+            if (file.exists()) {
+              val targetH = (img.heightPx * 0.65f * zoomFactor).coerceIn(80f, 520f).dp
+              AsyncImage(
+                model = file,
+                contentDescription = img.altText.ifBlank { null },
+                contentScale = ContentScale.Fit,
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .heightIn(max = targetH)
+                  .clip(RoundedCornerShape(4.dp)),
+              )
+            }
+          }
+        }
+      }
     }
+
     is DocxTableBlock -> {
       val hScroll = rememberScrollState()
+      val tableHasBorders = block.tableBorders.top?.isNone != true ||
+        block.tableBorders.bottom?.isNone != true ||
+        block.tableBorders.insideH?.isNone != true ||
+        block.tableBorders.insideV?.isNone != true
+      val tableBorderCol = block.tableBorders.insideH?.takeIf { !it.isNone }?.colorHex
+        ?: block.tableBorders.top?.takeIf { !it.isNone }?.colorHex
+
       Column(
         modifier = Modifier
           .fillMaxWidth()
+          .padding(vertical = 6.dp)
           .horizontalScroll(hScroll),
       ) {
         block.rows.forEach { row ->
           Row {
-            row.cells.forEach { cell ->
-              val cellText = cell.blocks.joinToString("\n") { b ->
-                if (b is DocxParagraphBlock) b.plainText() else ""
-              }.trim()
+            row.cells.filter { !it.isVerticalMergeContinue }.forEach { cell ->
+              val cellBg = cell.shadingHex?.let { parseDocxHexColor(it, Color.Transparent) }
+                ?: if (row.isHeaderRow) {
+                  if (isDarkTheme) Color(0xFF1E293B) else Color(0xFFF1F5F9)
+                } else {
+                  if (isDarkTheme) Color(0xFF0F172A) else Color.White
+                }
+              val cellHasExplicitNone = cell.borders.top?.isNone == true &&
+                cell.borders.bottom?.isNone == true &&
+                cell.borders.left?.isNone == true &&
+                cell.borders.right?.isNone == true
+              val showBorder = !cellHasExplicitNone && tableHasBorders
+              val borderColor = cell.borders.bottom?.takeIf { !it.isNone }?.colorHex
+                ?.let { parseDocxHexColor(it, dividerColor) }
+                ?: tableBorderCol?.let { parseDocxHexColor(it, dividerColor) }
+                ?: dividerColor
+              val cellWidthDp = ((cell.widthPercent?.times(3.4f) ?: (120f * cell.colSpan)) * zoomFactor)
+                .coerceIn(72f, 440f).dp
+              val cellTextColor = if (cell.shadingHex != null && !isVeryDarkColor(cellBg)) {
+                Color(0xFF111827)
+              } else {
+                defaultTextColor
+              }
+
               Surface(
-                border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
-                color = MaterialTheme.colorScheme.surface,
-                modifier = Modifier.width((120 * cell.colSpan).dp),
+                border = if (showBorder) BorderStroke(0.6.dp, borderColor) else null,
+                color = cellBg,
+                modifier = Modifier.width(cellWidthDp),
               ) {
-                Text(
-                  text = cellText.ifBlank { " " },
-                  fontSize = 12.sp,
-                  fontFamily = FontFamily.Serif,
-                  modifier = Modifier.padding(6.dp),
-                )
+                Column(
+                  modifier = Modifier
+                    .widthIn(min = cellWidthDp)
+                    .padding(horizontal = 6.dp, vertical = 5.dp),
+                  verticalArrangement = Arrangement.spacedBy(2.dp),
+                ) {
+                  val nonBlankBlocks = cell.blocks.filter { blk ->
+                    blk !is DocxParagraphBlock || blk.plainText().isNotBlank() || blk.runs.any { it.image != null }
+                  }
+                  if (nonBlankBlocks.isEmpty()) {
+                    Text(text = " ", fontSize = (11f * zoomFactor).coerceIn(9f, 22f).sp)
+                  } else {
+                    nonBlankBlocks.forEach { innerBlock ->
+                      DocxFallbackBlockItem(
+                        block = innerBlock,
+                        mediaCacheDirPath = mediaCacheDirPath,
+                        zoomFactor = (zoomFactor * 0.92f).coerceIn(0.6f, 2.0f),
+                        isDarkTheme = isDarkTheme,
+                        defaultTextColor = cellTextColor,
+                        dividerColor = dividerColor,
+                        queryLower = queryLower,
+                        isActiveSearchBlock = isActiveSearchBlock,
+                      )
+                    }
+                  }
+                }
               }
             }
           }
@@ -510,4 +828,12 @@ private fun DocxFallbackBlockItem(
       }
     }
   }
+}
+
+private fun parseDocxHexColor(hex: String, fallback: Color): Color =
+  runCatching { Color(AndroidColor.parseColor(hex)) }.getOrDefault(fallback)
+
+private fun isVeryDarkColor(c: Color): Boolean {
+  val luma = 0.299f * c.red + 0.587f * c.green + 0.114f * c.blue
+  return luma < 0.22f
 }

@@ -80,6 +80,7 @@ class MainActivity : ComponentActivity() {
       val uiState by viewModel.uiState.collectAsStateWithLifecycle()
       val pendingConsent by viewModel.pendingConsentIntent.collectAsStateWithLifecycle()
       val pendingLegacySignIn by viewModel.pendingLegacySignInIntent.collectAsStateWithLifecycle()
+      val pendingRecoverableAuth by viewModel.pendingRecoverableAuthIntent.collectAsStateWithLifecycle()
       val navController = rememberNavController()
       val snackbarHostState = remember { SnackbarHostState() }
 
@@ -109,6 +110,12 @@ class MainActivity : ComponentActivity() {
         viewModel.onLegacySignInResult(this@MainActivity, result.resultCode, result.data)
       }
 
+      val recoverableAuthLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult(),
+      ) { result ->
+        viewModel.onRecoverableAuthResult(this@MainActivity, result.resultCode)
+      }
+
       val installPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult(),
       ) {
@@ -128,6 +135,13 @@ class MainActivity : ComponentActivity() {
         pendingLegacySignIn?.let { signInIntent ->
           legacySignInLauncher.launch(signInIntent)
           viewModel.consumePendingLegacySignInIntent()
+        }
+      }
+
+      LaunchedEffect(pendingRecoverableAuth) {
+        pendingRecoverableAuth?.let { authIntent ->
+          recoverableAuthLauncher.launch(authIntent)
+          viewModel.consumePendingRecoverableAuthIntent()
         }
       }
 
@@ -162,7 +176,12 @@ class MainActivity : ComponentActivity() {
               navController.navigate(WordEditorRoute(docId = event.docId))
             }
             is NavigationEvent.OpenExcelEditor -> {
-              navController.navigate(ExcelEditorRoute(docId = event.docId))
+              navController.navigate(
+                ExcelEditorRoute(
+                  docId = event.docId,
+                  autoResumeSession = event.autoResumeSession,
+                )
+              )
             }
             is NavigationEvent.OpenPowerPointEditor -> {
               navController.navigate(PowerPointEditorRoute(docId = event.docId))
@@ -226,6 +245,8 @@ class MainActivity : ComponentActivity() {
                 onOpenCreateSheet = { type -> createSheetType = type },
                 onOpenGoogleSheetLink = { showGoogleSheetLinkDialog = true },
                 onOpenGoogleDocLink = { showGoogleDocLinkDialog = true },
+                onResumeExcelSession = { summary -> viewModel.resumeExcelWorkSession(summary) },
+                onDeleteExcelSession = { sessionId -> viewModel.deleteExcelWorkSession(sessionId) },
                 onNavigateSettings = { navController.navigate(SettingsRoute) },
                 onCheckUpdates = { viewModel.openUpdateDialog() },
                 onNavigateHelp = { navController.navigate(HelpRoute) },
@@ -337,9 +358,14 @@ class MainActivity : ComponentActivity() {
               val route = backStackEntry.toRoute<ExcelEditorRoute>()
               ExcelEditorScreen(
                 docId = route.docId,
+                autoResumeSession = route.autoResumeSession,
                 loadDocument = { id -> viewModel.getDocumentById(id) },
-                onBack = { navController.popBackStack() },
+                onBack = {
+                  viewModel.refreshExcelWorkSessions()
+                  navController.popBackStack()
+                },
                 onSaveDocument = { doc, sheet -> viewModel.saveSpreadsheetDocument(doc, sheet) },
+                onSaveDocumentAndWait = { doc, sheet -> viewModel.saveSpreadsheetDocumentAndWait(doc, sheet) },
                 onRename = { doc -> renameTarget = doc },
                 onShare = { doc -> shareDocument(doc) },
                 onOpenGoogleSheetLink = { showGoogleSheetLinkDialog = true },
@@ -360,6 +386,7 @@ class MainActivity : ComponentActivity() {
                   viewModel.refreshDriveExcelDocument(doc)
                 },
                 onRequestGoogleSignIn = { showAccountDialog = true },
+                onSessionsChanged = { viewModel.refreshExcelWorkSessions() },
               )
             }
 
@@ -409,6 +436,7 @@ class MainActivity : ComponentActivity() {
               onOpenAddGoogleAccount = {
                 runCatching { startActivity(viewModel.buildAddGoogleAccountIntent()) }
               },
+              onSwitchAccount = { viewModel.switchGoogleAccount(this@MainActivity) },
               onSignOut = { viewModel.signOut() },
               onDismiss = {
                 viewModel.clearAuthError()
@@ -524,6 +552,11 @@ class MainActivity : ComponentActivity() {
         }
       }
     }
+  }
+
+  override fun onResume() {
+    super.onResume()
+    viewModel.refreshExcelWorkSessions()
   }
 
   override fun onNewIntent(intent: Intent) {

@@ -7,10 +7,8 @@ import com.squareup.moshi.kotlin.reflect.KotlinJsonAdapterFactory
 import okhttp3.OkHttpClient
 import retrofit2.Retrofit
 import retrofit2.converter.moshi.MoshiConverterFactory
-import retrofit2.http.Body
 import retrofit2.http.GET
 import retrofit2.http.Header
-import retrofit2.http.POST
 import retrofit2.http.Path
 import retrofit2.http.Query
 import java.util.concurrent.TimeUnit
@@ -79,13 +77,6 @@ interface GoogleSheetsApi {
     @Query("ranges") ranges: List<String>,
     @Query("valueRenderOption") valueRenderOption: String = "FORMULA",
   ): BatchGetValuesResponse
-
-  @POST("v4/spreadsheets/{spreadsheetId}/values:batchUpdate")
-  suspend fun batchUpdateValues(
-    @Header("Authorization") bearerToken: String,
-    @Path("spreadsheetId") spreadsheetId: String,
-    @Body request: BatchUpdateValuesRequest,
-  ): BatchUpdateValuesResponse
 
   companion object {
     fun create(): GoogleSheetsApi {

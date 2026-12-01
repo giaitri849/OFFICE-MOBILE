@@ -27,7 +27,9 @@ import com.example.data.util.PresentationModel
 import com.example.data.util.SharedLinkParser
 import com.example.data.util.SpreadsheetModel
 import com.example.data.util.WordParagraph
+import com.example.data.util.XlsxWorkSessionSummary
 import java.io.File
+import java.io.IOException
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.SharedFlow
@@ -38,6 +40,7 @@ import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.stateIn
 import kotlinx.coroutines.launch
+import retrofit2.HttpException
 
 sealed interface DriveSyncState {
   data object SignedOut : DriveSyncState
@@ -59,7 +62,10 @@ sealed interface NavigationEvent {
 
   data class OpenWordEditor(val docId: String) : NavigationEvent
 
-  data class OpenExcelEditor(val docId: String) : NavigationEvent
+  data class OpenExcelEditor(
+    val docId: String,
+    val autoResumeSession: Boolean = false,
+  ) : NavigationEvent
 
   data class OpenPowerPointEditor(val docId: String) : NavigationEvent
 
@@ -87,6 +93,7 @@ data class EduOfficeUiState(
   val recentDocuments: List<OfficeDocument> = emptyList(),
   val sampleDocuments: List<OfficeDocument> = emptyList(),
   val deviceDocuments: List<OfficeDocument> = emptyList(),
+  val excelWorkSessions: List<XlsxWorkSessionSummary> = emptyList(),
   val preferences: AppPreferences = AppPreferences(),
   val driveState: DriveSyncState = DriveSyncState.SignedOut,
   val isAuthBusy: Boolean = false,
@@ -114,17 +121,22 @@ class EduOfficeViewModel(
   private val _pendingLegacySignInIntent = MutableStateFlow<Intent?>(null)
   val pendingLegacySignInIntent: StateFlow<Intent?> = _pendingLegacySignInIntent
 
+  private val _pendingRecoverableAuthIntent = MutableStateFlow<Intent?>(null)
+  val pendingRecoverableAuthIntent: StateFlow<Intent?> = _pendingRecoverableAuthIntent
+
   private val _navigationEvents = MutableSharedFlow<NavigationEvent>(extraBufferCapacity = 4)
   val navigationEvents: SharedFlow<NavigationEvent> = _navigationEvents.asSharedFlow()
 
   private val _snackbarMessages = MutableSharedFlow<String>(extraBufferCapacity = 8)
   val snackbarMessages: SharedFlow<String> = _snackbarMessages.asSharedFlow()
 
-  private var pendingSignInAccount: GoogleAccountInfo? = null
+  private val persistedAccountFlow = MutableStateFlow<GoogleAccountInfo?>(authManager.getPersistedAccount())
+  private var pendingSignInAccount: GoogleAccountInfo? = persistedAccountFlow.value
   private var autoSignInAttempted = false
   private var userExplicitlySignedOut = false
 
   private val updateState = MutableStateFlow(AppUpdateUiState())
+  private val excelWorkSessions = MutableStateFlow<List<XlsxWorkSessionSummary>>(emptyList())
   private var autoUpdateChecked = false
 
   private val authUiStateFlow = combine(
@@ -132,15 +144,17 @@ class EduOfficeViewModel(
     isAuthBusy,
     authErrorMessage,
     suggestAddGoogleAccount,
-  ) { drive, busy, err, suggestAdd ->
-    AuthUiTuple(drive, busy, err, suggestAdd)
+    persistedAccountFlow,
+  ) { drive, busy, err, suggestAdd, persisted ->
+    AuthUiTuple(drive, busy, err, suggestAdd, persisted)
   }
 
   private val systemUiStateFlow = combine(
     downloadingDocId,
     updateState,
-  ) { downloadingId, update ->
-    downloadingId to update
+    excelWorkSessions,
+  ) { downloadingId, update, sessions ->
+    Triple(downloadingId, update, sessions)
   }
 
   val uiState: StateFlow<EduOfficeUiState> = combine(
@@ -160,11 +174,23 @@ class EduOfficeViewModel(
     val prefs = values[3] as AppPreferences
     val authTuple = values[4] as AuthUiTuple
     @Suppress("UNCHECKED_CAST")
-    val sysPair = values[5] as Pair<String?, AppUpdateUiState>
-    val downloadingId = sysPair.first
-    val update = sysPair.second
+    val sysTriple = values[5] as Triple<String?, AppUpdateUiState, List<XlsxWorkSessionSummary>>
+    val downloadingId = sysTriple.first
+    val update = sysTriple.second
+    val sessions = sysTriple.third
 
-    val resolvedDriveState = if (prefs.accountInfo == null) {
+    val resolvedAccount = if (userExplicitlySignedOut) {
+      null
+    } else {
+      prefs.accountInfo ?: authTuple.persistedAccount
+    }
+    val effectivePrefs = if (resolvedAccount != prefs.accountInfo) {
+      prefs.copy(accountInfo = resolvedAccount)
+    } else {
+      prefs
+    }
+
+    val resolvedDriveState = if (resolvedAccount == null) {
       DriveSyncState.SignedOut
     } else if (authTuple.drive is DriveSyncState.SignedOut) {
       DriveSyncState.NeedsDrivePermission
@@ -176,7 +202,8 @@ class EduOfficeViewModel(
       recentDocuments = recents,
       sampleDocuments = samples,
       deviceDocuments = devices,
-      preferences = prefs,
+      excelWorkSessions = sessions,
+      preferences = effectivePrefs,
       driveState = resolvedDriveState,
       isAuthBusy = authTuple.busy,
       authErrorMessage = authTuple.error,
@@ -187,7 +214,9 @@ class EduOfficeViewModel(
   }.stateIn(
     scope = viewModelScope,
     started = SharingStarted.WhileSubscribed(5000),
-    initialValue = EduOfficeUiState(),
+    initialValue = EduOfficeUiState(
+      preferences = AppPreferences(accountInfo = authManager.getPersistedAccount()),
+    ),
   )
 
   private data class AuthUiTuple(
@@ -195,11 +224,46 @@ class EduOfficeViewModel(
     val busy: Boolean,
     val error: String?,
     val suggestAddAccount: Boolean,
+    val persistedAccount: GoogleAccountInfo?,
   )
 
   init {
     viewModelScope.launch {
       repository.initializeSamples()
+      excelWorkSessions.value = repository.listExcelWorkSessions()
+      val persisted = authManager.getPersistedAccount()
+      if (persisted != null) {
+        persistedAccountFlow.value = persisted
+        val stored = repository.appPreferences.first().accountInfo
+        if (stored == null) {
+          repository.saveAccountInfo(persisted)
+        }
+      }
+    }
+  }
+
+  fun refreshExcelWorkSessions() {
+    viewModelScope.launch {
+      excelWorkSessions.value = repository.listExcelWorkSessions()
+    }
+  }
+
+  fun resumeExcelWorkSession(summary: XlsxWorkSessionSummary) {
+    viewModelScope.launch {
+      val doc = if (summary.docId.isNotBlank()) repository.getDocumentById(summary.docId) else null
+      if (doc != null) {
+        _navigationEvents.emit(NavigationEvent.OpenExcelEditor(doc.id, autoResumeSession = true))
+      } else {
+        _snackbarMessages.emit("Không tìm thấy tệp gốc của phiên \"${summary.fileName}\". Hãy mở lại tệp từ bộ nhớ máy.")
+      }
+    }
+  }
+
+  fun deleteExcelWorkSession(sessionId: String) {
+    viewModelScope.launch {
+      repository.deleteExcelWorkSession(sessionId)
+      excelWorkSessions.value = repository.listExcelWorkSessions()
+      _snackbarMessages.emit("Đã xóa phiên làm việc nháp")
     }
   }
 
@@ -250,12 +314,18 @@ class EduOfficeViewModel(
           emitEditorOrViewerEvent(resolvedDoc)
           return@launch
         }
-        val token = authManager.getCachedAccessToken()
-          ?: activity?.let { authManager.trySilentDriveToken(it) }
+        val token = acquireDriveToken(activity = activity, forceRefresh = false, surfaceRecoveryUi = true)
         if (!token.isNullOrBlank() && !doc.driveFileId.isNullOrBlank()) {
           downloadingDocId.value = doc.id
           _snackbarMessages.emit("Đang mở \"${doc.title}\" từ Google Drive...")
-          val downloadResult = repository.downloadDriveFileForOffline(token, doc)
+          val on401Refresh: suspend (String) -> String? = {
+            acquireDriveToken(activity = activity, forceRefresh = true, surfaceRecoveryUi = true)
+          }
+          val downloadResult = repository.downloadDriveFileForOffline(
+            accessToken = token,
+            doc = doc,
+            onTokenUnauthorized = on401Refresh,
+          )
           val finalResult = if (downloadResult.isFailure && doc.type == DocumentType.SHEET) {
             val parsed = SharedLinkParser.parseSharedText(doc.uriOrUrl, doc.title)
               ?: ParsedSharedLink(
@@ -267,8 +337,9 @@ class EduOfficeViewModel(
               )
             repository.fetchSharedGoogleSheetToLocalXlsx(
               parsed = parsed,
-              accessToken = token,
+              accessToken = authManager.getCachedAccessToken() ?: token,
               saveToRecent = true,
+              onTokenUnauthorized = on401Refresh,
             )
           } else if (downloadResult.isFailure && doc.type == DocumentType.DOC) {
             val parsed = SharedLinkParser.parseSharedText(doc.uriOrUrl, doc.title)
@@ -281,7 +352,7 @@ class EduOfficeViewModel(
               )
             repository.fetchSharedGoogleDocToLocalDocx(
               parsed = parsed,
-              accessToken = token,
+              accessToken = authManager.getCachedAccessToken() ?: token,
               saveToRecent = true,
             )
           } else {
@@ -294,16 +365,18 @@ class EduOfficeViewModel(
           }.onFailure { err ->
             val msg = err.localizedMessage.orEmpty()
             if (msg.contains("401")) {
-              authManager.clearCachedAccessToken()
-              if (activity != null) {
+              val retried = acquireDriveToken(activity = activity, forceRefresh = true, surfaceRecoveryUi = true)
+              if (retried == null && _pendingRecoverableAuthIntent.value == null && activity != null) {
                 authorizeDriveAndRefresh(activity)
                 return@launch
               }
             }
             _snackbarMessages.emit("Đang mở qua trình xem web do tệp hạn chế tải xuống trực tiếp.")
           }
+        } else if (_pendingRecoverableAuthIntent.value != null) {
+          return@launch
         } else if (activity != null) {
-          _snackbarMessages.emit("Vui lòng cấp quyền Google Drive để đọc tệp trực tiếp.")
+          _snackbarMessages.emit("Vui lòng cấp quyền chỉ đọc Google Drive để mở tệp trực tiếp.")
           authorizeDriveAndRefresh(activity)
           return@launch
         }
@@ -415,52 +488,20 @@ class EduOfficeViewModel(
     }
   }
 
-  fun createDocument(title: String, type: DocumentType, onGoogleDrive: Boolean, activity: Activity?) {
+  fun createDocument(title: String, type: DocumentType, onGoogleDrive: Boolean, @Suppress("UNUSED_PARAMETER") activity: Activity?) {
     viewModelScope.launch {
-      if (onGoogleDrive) {
-        val token = authManager.getCachedAccessToken()
-        if (token.isNullOrBlank()) {
-          if (activity != null) {
-            authorizeDriveAndRefresh(activity)
-          } else {
-            _snackbarMessages.emit("Vui lòng đăng nhập Google và cấp quyền Drive trước.")
-          }
-          return@launch
+      runCatching {
+        repository.createLocalDocument(title, type)
+      }.onSuccess { doc ->
+        val note = if (onGoogleDrive) {
+          "Đã tạo \"${doc.title}\" cục bộ (Google Drive ở chế độ chỉ đọc an toàn)"
+        } else {
+          "Đã tạo \"${doc.title}\""
         }
-        driveState.value = DriveSyncState.Loading
-        repository.createDriveDocument(token, title, type)
-          .onSuccess { created ->
-            _snackbarMessages.emit("Đã tạo \"${created.title}\" trên Google Drive")
-            refreshDriveFiles(token)
-            if (created.type == DocumentType.SHEET && SharedLinkParser.isGoogleSheetUrl(created.uriOrUrl)) {
-              val parsed = SharedLinkParser.parseSharedText(created.uriOrUrl, created.title)
-              if (parsed != null) {
-                openSharedGoogleLink(parsed)
-                return@onSuccess
-              }
-            }
-            _navigationEvents.emit(
-              NavigationEvent.OpenWebViewer(
-                url = created.uriOrUrl,
-                title = created.title,
-                docType = created.type,
-                driveFileId = created.driveFileId,
-              )
-            )
-          }
-          .onFailure { e ->
-            driveState.value = DriveSyncState.Error(e.localizedMessage ?: "Không thể tạo tệp trên Drive")
-            _snackbarMessages.emit("Tạo tệp Drive thất bại: ${e.localizedMessage ?: "Lỗi mạng"}")
-          }
-      } else {
-        runCatching {
-          repository.createLocalDocument(title, type)
-        }.onSuccess { doc ->
-          _snackbarMessages.emit("Đã tạo \"${doc.title}\"")
-          emitEditorOrViewerEvent(doc)
-        }.onFailure { e ->
-          _snackbarMessages.emit("Không thể tạo tệp mới: ${e.localizedMessage ?: "Lỗi"}")
-        }
+        _snackbarMessages.emit(note)
+        emitEditorOrViewerEvent(doc)
+      }.onFailure { e ->
+        _snackbarMessages.emit("Không thể tạo tệp mới: ${e.localizedMessage ?: "Lỗi"}")
       }
     }
   }
@@ -475,57 +516,27 @@ class EduOfficeViewModel(
 
   fun saveSpreadsheetDocument(doc: OfficeDocument, model: SpreadsheetModel) {
     viewModelScope.launch {
-      runCatching { repository.saveSpreadsheetDocument(doc, model) }
-        .onSuccess { saved ->
-          val token = authManager.getCachedAccessToken()
-          val hasLinkedSheet = !saved.driveFileId.isNullOrBlank() || SharedLinkParser.isGoogleSheetUrl(saved.uriOrUrl)
-          if (hasLinkedSheet && !token.isNullOrBlank()) {
-            repository.syncSpreadsheetToGoogleSheet(token, saved, model)
-              .onSuccess { updatedCells ->
-                _snackbarMessages.emit("Đã lưu & đồng bộ $updatedCells ô lên Google Sheet \"${saved.title}\"")
-              }
-              .onFailure {
-                _snackbarMessages.emit("Đã lưu trang tính Excel cục bộ \"${saved.title}\"")
-              }
-          } else {
-            _snackbarMessages.emit("Đã lưu trang tính Excel \"${saved.title}\"")
-          }
-        }
-        .onFailure { _snackbarMessages.emit("Lỗi khi lưu tệp: ${it.localizedMessage ?: "Lỗi"}") }
+      saveSpreadsheetDocumentAndWait(doc, model)
     }
   }
 
+  suspend fun saveSpreadsheetDocumentAndWait(doc: OfficeDocument, model: SpreadsheetModel): Result<OfficeDocument> {
+    val result = runCatching { repository.saveSpreadsheetDocument(doc, model) }
+    result
+      .onSuccess { saved ->
+        _snackbarMessages.emit("Đã lưu bản sao cục bộ \"${saved.title}\"")
+      }
+      .onFailure { _snackbarMessages.emit("Lỗi khi lưu tệp: ${it.localizedMessage ?: "Lỗi"}") }
+    return result
+  }
+
   fun syncSpreadsheetToGoogleSheet(
-    doc: OfficeDocument,
-    model: SpreadsheetModel,
-    activity: Activity,
+    @Suppress("UNUSED_PARAMETER") doc: OfficeDocument,
+    @Suppress("UNUSED_PARAMETER") model: SpreadsheetModel,
+    @Suppress("UNUSED_PARAMETER") activity: Activity,
   ) {
     viewModelScope.launch {
-      val saved = runCatching { repository.saveSpreadsheetDocument(doc, model) }.getOrElse {
-        _snackbarMessages.emit("Lỗi khi lưu tệp cục bộ: ${it.localizedMessage ?: "Lỗi"}")
-        return@launch
-      }
-      val token = authManager.getCachedAccessToken()
-        ?: authManager.trySilentDriveToken(activity)
-      if (token.isNullOrBlank()) {
-        _snackbarMessages.emit("Vui lòng kết nối quyền Google Drive & Sheets để đồng bộ lên Google Sheet.")
-        authorizeDriveAndRefresh(activity)
-        return@launch
-      }
-      _snackbarMessages.emit("Đang đồng bộ lên Google Sheet...")
-      repository.syncSpreadsheetToGoogleSheet(token, saved, model)
-        .onSuccess { updatedCells ->
-          _snackbarMessages.emit("Đã đồng bộ thành công $updatedCells ô lên Google Sheet!")
-        }
-        .onFailure { err ->
-          val msg = err.localizedMessage ?: "Lỗi không xác định"
-          if (msg.contains("401")) {
-            authManager.clearCachedAccessToken()
-            authorizeDriveAndRefresh(activity)
-          } else {
-            _snackbarMessages.emit("Đồng bộ Google Sheet thất bại: $msg")
-          }
-        }
+      _snackbarMessages.emit("Trình đọc Excel hoạt động ở chế độ chỉ đọc an toàn — không ghi đè Google Sheets gốc.")
     }
   }
 
@@ -561,12 +572,8 @@ class EduOfficeViewModel(
 
   fun renameDocument(doc: OfficeDocument, newTitle: String) {
     viewModelScope.launch {
-      repository.renameDocument(doc, newTitle, authManager.getCachedAccessToken())
-      _snackbarMessages.emit("Đã đổi tên thành \"$newTitle\"")
-      val token = authManager.getCachedAccessToken()
-      if (doc.source == DocumentSource.GOOGLE_DRIVE && !token.isNullOrBlank()) {
-        refreshDriveFiles(token)
-      }
+      repository.renameDocument(doc, newTitle, null)
+      _snackbarMessages.emit("Đã đổi tên hiển thị thành \"$newTitle\"")
     }
   }
 
@@ -579,16 +586,24 @@ class EduOfficeViewModel(
 
   fun downloadForOffline(doc: OfficeDocument, activity: Activity) {
     viewModelScope.launch {
-      val token = authManager.getCachedAccessToken()
+      val token = acquireDriveToken(activity = activity, forceRefresh = false, surfaceRecoveryUi = true)
       if (token.isNullOrBlank()) {
-        _snackbarMessages.emit("Vui lòng kết nối Google Drive để tải tệp về máy.")
-        authorizeDriveAndRefresh(activity)
+        if (_pendingRecoverableAuthIntent.value == null) {
+          _snackbarMessages.emit("Vui lòng kết nối quyền chỉ đọc Google Drive để tải tệp về máy.")
+          authorizeDriveAndRefresh(activity)
+        }
         return@launch
       }
       downloadingDocId.value = doc.id
-      repository.downloadDriveFileForOffline(token, doc)
+      repository.downloadDriveFileForOffline(
+        accessToken = token,
+        doc = doc,
+        onTokenUnauthorized = {
+          acquireDriveToken(activity = activity, forceRefresh = true, surfaceRecoveryUi = true)
+        },
+      )
         .onSuccess { updated ->
-          _snackbarMessages.emit("Đã lưu \"${updated.title}\" để xem offline")
+          _snackbarMessages.emit("Đã lưu bản đọc offline \"${updated.title}\"")
         }
         .onFailure { e ->
           _snackbarMessages.emit("Tải xuống thất bại: ${e.localizedMessage ?: "Vui lòng thử lại"}")
@@ -624,15 +639,18 @@ class EduOfficeViewModel(
   }
 
   suspend fun refreshDriveExcelDocument(doc: OfficeDocument): Result<OfficeDocument> {
-    val token = authManager.getCachedAccessToken()
-    val result = repository.refreshDriveExcelDocument(doc, token)
+    val token = acquireDriveToken(activity = null, forceRefresh = false, surfaceRecoveryUi = true)
+    val result = repository.refreshDriveExcelDocument(
+      doc = doc,
+      accessToken = token,
+      onTokenUnauthorized = {
+        acquireDriveToken(activity = null, forceRefresh = true, surfaceRecoveryUi = true)
+      },
+    )
     result.onSuccess { updated ->
-      _snackbarMessages.emit("Đã cập nhật bản mới nhất của \"${updated.title}\" từ Google Drive")
+      _snackbarMessages.emit("Đã cập nhật bản đọc mới nhất của \"${updated.title}\" từ Google Drive")
     }.onFailure { err ->
       val msg = err.localizedMessage ?: "Không thể làm mới từ Google Drive."
-      if (msg.contains("hết hạn", ignoreCase = true) || msg.contains("401")) {
-        authManager.clearCachedAccessToken()
-      }
       _snackbarMessages.emit(msg)
     }
     return result
@@ -655,14 +673,14 @@ class EduOfficeViewModel(
   }
 
   suspend fun refreshDriveWordDocument(doc: OfficeDocument): Result<OfficeDocument> {
-    val token = authManager.getCachedAccessToken()
+    val token = acquireDriveToken(activity = null, forceRefresh = false, surfaceRecoveryUi = true)
     val result = repository.refreshDriveWordDocument(doc, token)
     result.onSuccess { updated ->
       _snackbarMessages.emit("Đã cập nhật bản mới nhất của \"${updated.title}\" từ Google Drive")
     }.onFailure { err ->
       val msg = err.localizedMessage ?: "Không thể làm mới từ Google Drive."
       if (msg.contains("hết hạn", ignoreCase = true) || msg.contains("401")) {
-        authManager.clearCachedAccessToken()
+        acquireDriveToken(activity = null, forceRefresh = true, surfaceRecoveryUi = true)
       }
       _snackbarMessages.emit(msg)
     }
@@ -723,15 +741,18 @@ class EduOfficeViewModel(
         SharedLinkParser.isGoogleDriveFileUrl(parsed.url)
       )
     if (isExcelOrSheetLink) {
-      _snackbarMessages.emit("Đang tải bảng tính từ Google Drive về trình Excel PC...")
-      val token = authManager.getCachedAccessToken()
+      _snackbarMessages.emit("Đang tải bản đọc bảng tính từ Google Drive về Excel PC...")
+      val token = acquireDriveToken(activity = null, forceRefresh = false, surfaceRecoveryUi = false)
       val downloaded = repository.fetchSharedGoogleSheetToLocalXlsx(
         parsed = parsed,
         accessToken = token,
         saveToRecent = autoSave,
+        onTokenUnauthorized = {
+          acquireDriveToken(activity = null, forceRefresh = true, surfaceRecoveryUi = true)
+        },
       )
       downloaded.onSuccess { localSheetDoc ->
-        _snackbarMessages.emit("Đã mở \"${localSheetDoc.title}\" trong Excel PC")
+        _snackbarMessages.emit("Đã mở \"${localSheetDoc.title}\" trong Excel PC (Chỉ đọc)")
         _navigationEvents.emit(NavigationEvent.OpenExcelEditor(localSheetDoc.id))
         return
       }.onFailure { err ->
@@ -757,7 +778,7 @@ class EduOfficeViewModel(
       )
     if (isWordOrDocLink) {
       _snackbarMessages.emit("Đang tải văn bản Word từ Google Drive về trình Word PC...")
-      val token = authManager.getCachedAccessToken()
+      val token = acquireDriveToken(activity = null, forceRefresh = false, surfaceRecoveryUi = false)
       val downloaded = repository.fetchSharedGoogleDocToLocalDocx(
         parsed = parsed,
         accessToken = token,
@@ -805,28 +826,79 @@ class EduOfficeViewModel(
     suggestAddGoogleAccount.value = false
   }
 
+  private suspend fun acquireDriveToken(
+    activity: Activity? = null,
+    forceRefresh: Boolean = false,
+    surfaceRecoveryUi: Boolean = false,
+  ): String? {
+    val email = persistedAccountFlow.value?.email
+      ?: uiState.value.preferences.accountInfo?.email
+    val fromAuthUtil = authManager.getValidDriveAccessToken(
+      forceRefresh = forceRefresh,
+      emailOverride = email,
+    )
+    if (!fromAuthUtil.isNullOrBlank()) return fromAuthUtil
+
+    val recoverable = authManager.consumeLastRecoverableAuthIntent()
+    if (recoverable != null) {
+      if (surfaceRecoveryUi) {
+        _pendingRecoverableAuthIntent.value = recoverable
+      }
+      return null
+    }
+    if (activity != null && !forceRefresh) {
+      return authManager.trySilentDriveToken(activity = activity, forceRefresh = false)
+    }
+    return null
+  }
+
   fun attemptAutoSignIn(activity: Activity) {
     if (autoSignInAttempted || userExplicitlySignedOut) return
     autoSignInAttempted = true
     viewModelScope.launch {
-      if (repository.appPreferences.first().accountInfo != null) {
+      // 1. Instantly restore permanently saved Google account from google_auth_prefs / DataStore
+      val persisted = authManager.getPersistedAccount() ?: repository.appPreferences.first().accountInfo
+      if (persisted != null) {
+        authManager.savePersistedAccount(persisted)
+        persistedAccountFlow.value = persisted
+        pendingSignInAccount = persisted
+        repository.saveAccountInfo(persisted)
+
+        // Silently obtain/refresh read-only Drive token in the background (never prompts or logs out if offline)
+        val silentToken = acquireDriveToken(activity = activity, forceRefresh = false, surfaceRecoveryUi = false)
+        if (!silentToken.isNullOrBlank()) {
+          val enriched = repository.fetchAndMergeGoogleUserInfo(silentToken, persisted)
+          authManager.savePersistedAccount(enriched)
+          persistedAccountFlow.value = enriched
+          pendingSignInAccount = enriched
+          refreshDriveFiles(silentToken)
+        } else if (persisted.hasDriveAccess) {
+          // Offline or token not yet ready: keep signed-in session completely intact
+          driveState.value = DriveSyncState.Error("Đang ngoại tuyến hoặc chưa đồng bộ được Drive. Tài khoản Google vẫn được duy trì đăng nhập.")
+        } else {
+          driveState.value = DriveSyncState.NeedsDrivePermission
+        }
         return@launch
       }
+
+      // 2. First-time silent check against device GoogleSignIn / authorized Credential Manager
       when (val outcome = authManager.trySilentAutoSignIn(activity)) {
         is SignInOutcome.Success -> {
+          authManager.savePersistedAccount(outcome.account)
+          persistedAccountFlow.value = outcome.account
           pendingSignInAccount = outcome.account
           repository.saveAccountInfo(outcome.account)
-          when (val driveOutcome = authManager.authorizeDriveScopes(activity)) {
-            is DriveAuthOutcome.Authorized -> {
-              val enriched = repository.fetchAndMergeGoogleUserInfo(driveOutcome.accessToken, outcome.account)
-              pendingSignInAccount = enriched
-              refreshDriveFiles(driveOutcome.accessToken)
-            }
-            is DriveAuthOutcome.NeedsResolution, is DriveAuthOutcome.Error -> {
-              driveState.value = DriveSyncState.NeedsDrivePermission
-            }
+          val silentToken = acquireDriveToken(activity = activity, forceRefresh = false, surfaceRecoveryUi = false)
+          if (!silentToken.isNullOrBlank()) {
+            val enriched = repository.fetchAndMergeGoogleUserInfo(silentToken, outcome.account)
+            authManager.savePersistedAccount(enriched)
+            persistedAccountFlow.value = enriched
+            pendingSignInAccount = enriched
+            refreshDriveFiles(silentToken)
+          } else {
+            driveState.value = DriveSyncState.NeedsDrivePermission
           }
-          _snackbarMessages.emit("Đã tự động đăng nhập ${outcome.account.displayName}")
+          _snackbarMessages.emit("Đã tự động khôi phục đăng nhập ${outcome.account.displayName}")
         }
         else -> Unit
       }
@@ -856,14 +928,18 @@ class EduOfficeViewModel(
         is SignInOutcome.Success -> {
           authErrorMessage.value = null
           suggestAddGoogleAccount.value = false
+          authManager.savePersistedAccount(outcome.account)
+          persistedAccountFlow.value = outcome.account
           pendingSignInAccount = outcome.account
           repository.saveAccountInfo(outcome.account)
-          val silentDriveToken = authManager.trySilentDriveToken(activity)
+          val silentDriveToken = acquireDriveToken(activity = activity, forceRefresh = false, surfaceRecoveryUi = false)
           if (!silentDriveToken.isNullOrBlank()) {
             val enriched = repository.fetchAndMergeGoogleUserInfo(silentDriveToken, outcome.account)
+            authManager.savePersistedAccount(enriched)
+            persistedAccountFlow.value = enriched
             pendingSignInAccount = enriched
             refreshDriveFiles(silentDriveToken)
-            _snackbarMessages.emit("Đã đăng nhập ${enriched.displayName} và kết nối Google Drive")
+            _snackbarMessages.emit("Đã đăng nhập ${enriched.displayName} và kết nối chỉ đọc Google Drive")
           } else {
             driveState.value = DriveSyncState.NeedsDrivePermission
             _snackbarMessages.emit("Đã đăng nhập Gmail: ${outcome.account.email.ifBlank { outcome.account.displayName }}")
@@ -877,6 +953,8 @@ class EduOfficeViewModel(
             hasDriveAccess = true,
           )
           val enriched = repository.fetchAndMergeGoogleUserInfo(outcome.accessToken, fallback)
+          authManager.savePersistedAccount(enriched)
+          persistedAccountFlow.value = enriched
           pendingSignInAccount = enriched
           refreshDriveFiles(outcome.accessToken)
           _snackbarMessages.emit("Đã đăng nhập ${enriched.displayName}")
@@ -911,14 +989,18 @@ class EduOfficeViewModel(
         is SignInOutcome.Success -> {
           authErrorMessage.value = null
           suggestAddGoogleAccount.value = false
+          authManager.savePersistedAccount(outcome.account)
+          persistedAccountFlow.value = outcome.account
           pendingSignInAccount = outcome.account
           repository.saveAccountInfo(outcome.account)
-          val silentDriveToken = authManager.trySilentDriveToken(activity)
+          val silentDriveToken = acquireDriveToken(activity = activity, forceRefresh = false, surfaceRecoveryUi = false)
           if (!silentDriveToken.isNullOrBlank()) {
             val enriched = repository.fetchAndMergeGoogleUserInfo(silentDriveToken, outcome.account)
+            authManager.savePersistedAccount(enriched)
+            persistedAccountFlow.value = enriched
             pendingSignInAccount = enriched
             refreshDriveFiles(silentDriveToken)
-            _snackbarMessages.emit("Đã đăng nhập ${enriched.displayName} và kết nối Google Drive")
+            _snackbarMessages.emit("Đã đăng nhập ${enriched.displayName} và kết nối chỉ đọc Google Drive")
           } else {
             driveState.value = DriveSyncState.NeedsDrivePermission
             _snackbarMessages.emit("Đã đăng nhập Gmail: ${outcome.account.email.ifBlank { outcome.account.displayName }}")
@@ -945,6 +1027,39 @@ class EduOfficeViewModel(
     _pendingLegacySignInIntent.value = null
   }
 
+  fun consumePendingRecoverableAuthIntent() {
+    _pendingRecoverableAuthIntent.value = null
+  }
+
+  fun onRecoverableAuthResult(activity: Activity, resultCode: Int) {
+    _pendingRecoverableAuthIntent.value = null
+    if (resultCode != Activity.RESULT_OK) {
+      viewModelScope.launch {
+        driveState.value = DriveSyncState.NeedsDrivePermission
+        _snackbarMessages.emit("Chưa hoàn tất cấp quyền chỉ đọc Google Drive.")
+      }
+      return
+    }
+    viewModelScope.launch {
+      isAuthBusy.value = true
+      val freshToken = authManager.getValidDriveAccessToken(forceRefresh = true)
+      if (!freshToken.isNullOrBlank()) {
+        val baseAccount = pendingSignInAccount ?: uiState.value.preferences.accountInfo
+        if (baseAccount != null) {
+          val enriched = repository.fetchAndMergeGoogleUserInfo(freshToken, baseAccount)
+          authManager.savePersistedAccount(enriched)
+          persistedAccountFlow.value = enriched
+          pendingSignInAccount = enriched
+        }
+        refreshDriveFiles(freshToken)
+        _snackbarMessages.emit("Đã cấp quyền chỉ đọc Google Drive thành công")
+      } else {
+        authorizeDriveAndRefresh(activity)
+      }
+      isAuthBusy.value = false
+    }
+  }
+
   fun buildAddGoogleAccountIntent(): Intent = authManager.buildAddGoogleAccountIntent()
 
   fun authorizeDriveAndRefresh(activity: Activity) {
@@ -967,6 +1082,8 @@ class EduOfficeViewModel(
       is DriveAuthOutcome.Authorized -> {
         authErrorMessage.value = null
         val enriched = repository.fetchAndMergeGoogleUserInfo(auth.accessToken, account)
+        authManager.savePersistedAccount(enriched)
+        persistedAccountFlow.value = enriched
         pendingSignInAccount = enriched
         refreshDriveFiles(auth.accessToken)
       }
@@ -998,9 +1115,11 @@ class EduOfficeViewModel(
               hasDriveAccess = true,
             )
           val enriched = repository.fetchAndMergeGoogleUserInfo(outcome.accessToken, baseAccount)
+          authManager.savePersistedAccount(enriched)
+          persistedAccountFlow.value = enriched
           pendingSignInAccount = enriched
           refreshDriveFiles(outcome.accessToken)
-          _snackbarMessages.emit("Đã kết nối tài khoản ${enriched.displayName}")
+          _snackbarMessages.emit("Đã kết nối chỉ đọc Google Drive cho ${enriched.displayName}")
         }
         is DriveAuthOutcome.Error -> {
           driveState.value = DriveSyncState.NeedsDrivePermission
@@ -1018,12 +1137,12 @@ class EduOfficeViewModel(
   }
 
   fun syncDriveFiles(activity: Activity) {
-    val cachedToken = authManager.getCachedAccessToken()
-    if (cachedToken.isNullOrBlank()) {
-      authorizeDriveAndRefresh(activity)
-    } else {
-      viewModelScope.launch {
-        refreshDriveFiles(cachedToken)
+    viewModelScope.launch {
+      val token = acquireDriveToken(activity = activity, forceRefresh = false, surfaceRecoveryUi = true)
+      if (!token.isNullOrBlank()) {
+        refreshDriveFiles(token)
+      } else if (_pendingRecoverableAuthIntent.value == null) {
+        authorizeDriveAndRefresh(activity)
       }
     }
   }
@@ -1033,15 +1152,14 @@ class EduOfficeViewModel(
       if (driveState.value is DriveSyncState.Loading || driveState.value is DriveSyncState.Loaded) {
         return@launch
       }
-      val token = authManager.getCachedAccessToken()
-        ?: authManager.trySilentDriveToken(activity)
+      val token = acquireDriveToken(activity = activity, forceRefresh = false, surfaceRecoveryUi = false)
       if (!token.isNullOrBlank()) {
         refreshDriveFiles(token)
       }
     }
   }
 
-  private suspend fun refreshDriveFiles(accessToken: String) {
+  private suspend fun refreshDriveFiles(accessToken: String, allow401Retry: Boolean = true) {
     driveState.value = DriveSyncState.Loading
     repository.fetchGoogleDriveFiles(accessToken)
       .onSuccess { files ->
@@ -1049,9 +1167,21 @@ class EduOfficeViewModel(
       }
       .onFailure { e ->
         val msg = e.localizedMessage ?: "Không thể đồng bộ Google Drive"
-        if (msg.contains("401")) {
-          authManager.clearCachedAccessToken()
+        val is401 = msg.contains("401") || (e as? HttpException)?.code() == 401
+        val isNetworkError = e is IOException || e.cause is IOException
+        if (is401 && allow401Retry) {
+          val refreshed = acquireDriveToken(activity = null, forceRefresh = true, surfaceRecoveryUi = true)
+          if (!refreshed.isNullOrBlank()) {
+            refreshDriveFiles(refreshed, allow401Retry = false)
+            return
+          }
+          // Preserve Google sign-in session; only show Drive permission prompt if consent was revoked
           driveState.value = DriveSyncState.NeedsDrivePermission
+        } else if (is401) {
+          driveState.value = DriveSyncState.NeedsDrivePermission
+        } else if (isNetworkError) {
+          // Offline: NEVER clear persisted Google session
+          driveState.value = DriveSyncState.Error("Không có kết nối mạng. Tài khoản Google vẫn được duy trì đăng nhập.")
         } else {
           driveState.value = DriveSyncState.Error(msg)
         }
@@ -1062,10 +1192,25 @@ class EduOfficeViewModel(
     viewModelScope.launch {
       userExplicitlySignedOut = true
       authManager.signOut()
+      persistedAccountFlow.value = null
       repository.saveAccountInfo(null)
       pendingSignInAccount = null
       driveState.value = DriveSyncState.SignedOut
       _snackbarMessages.emit("Đã đăng xuất khỏi tài khoản Google")
+    }
+  }
+
+  fun switchGoogleAccount(activity: Activity) {
+    viewModelScope.launch {
+      isAuthBusy.value = true
+      userExplicitlySignedOut = false
+      authManager.signOut()
+      persistedAccountFlow.value = null
+      repository.saveAccountInfo(null)
+      pendingSignInAccount = null
+      driveState.value = DriveSyncState.SignedOut
+      isAuthBusy.value = false
+      signInWithGoogle(activity)
     }
   }
 
