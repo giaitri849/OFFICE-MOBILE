@@ -41,6 +41,7 @@ import com.example.ui.components.AccountManagementDialog
 import com.example.ui.components.AppUpdateDialog
 import com.example.ui.components.CorrespondingAppSuggestionSheet
 import com.example.ui.components.CreateDocumentSheet
+import com.example.ui.components.OpenGoogleDocLinkDialog
 import com.example.ui.components.OpenGoogleSheetLinkDialog
 import com.example.ui.components.RenameDocumentDialog
 import com.example.ui.editors.ExcelEditorScreen
@@ -88,6 +89,7 @@ class MainActivity : ComponentActivity() {
       var externalUrlPrompt by remember { mutableStateOf<String?>(null) }
       var appSuggestion by remember { mutableStateOf<ExternalAppSuggestion?>(null) }
       var showGoogleSheetLinkDialog by remember { mutableStateOf(false) }
+      var showGoogleDocLinkDialog by remember { mutableStateOf(false) }
 
       val openDocumentLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument(),
@@ -223,6 +225,7 @@ class MainActivity : ComponentActivity() {
                 onOpenAccountDialog = { showAccountDialog = true },
                 onOpenCreateSheet = { type -> createSheetType = type },
                 onOpenGoogleSheetLink = { showGoogleSheetLinkDialog = true },
+                onOpenGoogleDocLink = { showGoogleDocLinkDialog = true },
                 onNavigateSettings = { navController.navigate(SettingsRoute) },
                 onCheckUpdates = { viewModel.openUpdateDialog() },
                 onNavigateHelp = { navController.navigate(HelpRoute) },
@@ -312,6 +315,21 @@ class MainActivity : ComponentActivity() {
                 onExportPdf = { doc, paragraphs -> viewModel.exportWordToPdf(doc, paragraphs) },
                 onRename = { doc -> renameTarget = doc },
                 onShare = { doc -> shareDocument(doc) },
+                onOpenGoogleDocLink = { showGoogleDocLinkDialog = true },
+                onOpenSourceWebUrl = { url, title, driveId ->
+                  navController.navigate(
+                    WebViewerRoute(
+                      url = url,
+                      title = title,
+                      docType = DocumentType.DOC.name,
+                      driveFileId = driveId,
+                    )
+                  )
+                },
+                onRefreshFromDrive = { doc ->
+                  viewModel.refreshDriveWordDocument(doc)
+                },
+                onRequestGoogleSignIn = { showAccountDialog = true },
               )
             }
 
@@ -338,6 +356,10 @@ class MainActivity : ComponentActivity() {
                 onSyncToGoogleSheet = { doc, sheet ->
                   viewModel.syncSpreadsheetToGoogleSheet(doc, sheet, this@MainActivity)
                 },
+                onRefreshFromDrive = { doc ->
+                  viewModel.refreshDriveExcelDocument(doc)
+                },
+                onRequestGoogleSignIn = { showAccountDialog = true },
               )
             }
 
@@ -486,6 +508,16 @@ class MainActivity : ComponentActivity() {
               onConfirmUrl = { url ->
                 showGoogleSheetLinkDialog = false
                 viewModel.openSharedGoogleSheetUrl(url)
+              },
+            )
+          }
+
+          if (showGoogleDocLinkDialog) {
+            OpenGoogleDocLinkDialog(
+              onDismiss = { showGoogleDocLinkDialog = false },
+              onConfirmUrl = { url ->
+                showGoogleDocLinkDialog = false
+                viewModel.openSharedGoogleDocUrl(url)
               },
             )
           }

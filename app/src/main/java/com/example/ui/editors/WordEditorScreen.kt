@@ -85,6 +85,7 @@ import androidx.compose.material.icons.rounded.Title
 import androidx.compose.material.icons.rounded.Toc
 import androidx.compose.material.icons.rounded.ViewHeadline
 import androidx.compose.material.icons.rounded.Visibility
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material.icons.rounded.BrandingWatermark
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -95,6 +96,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -106,6 +108,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -114,6 +117,7 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -140,7 +144,11 @@ import androidx.compose.ui.unit.sp
 import androidx.core.content.FileProvider
 import com.example.R
 import com.example.data.model.OfficeDocument
+import com.example.data.util.DocxParseResult
+import com.example.data.util.DocxPcDocument
+import com.example.data.util.DocxPcParser
 import com.example.data.util.OfficeXmlCodec
+import com.example.data.util.SharedLinkParser
 import com.example.data.util.WordAlignment
 import com.example.data.util.WordParagraph
 import com.example.data.util.WordTableCell
@@ -188,6 +196,10 @@ fun WordEditorScreen(
   onExportPdf: (OfficeDocument, List<WordParagraph>) -> Unit,
   onRename: (OfficeDocument) -> Unit,
   onShare: (OfficeDocument) -> Unit,
+  onOpenGoogleDocLink: () -> Unit = {},
+  onOpenSourceWebUrl: (url: String, title: String, driveFileId: String?) -> Unit = { _, _, _ -> },
+  onRefreshFromDrive: (suspend (OfficeDocument) -> Result<OfficeDocument>)? = null,
+  onRequestGoogleSignIn: () -> Unit = {},
 ) {
   val context = LocalContext.current
   val scope = rememberCoroutineScope()
@@ -197,6 +209,15 @@ fun WordEditorScreen(
   var document by remember(docId) { mutableStateOf<OfficeDocument?>(null) }
   var paragraphs by remember(docId) { mutableStateOf<List<WordParagraph>>(emptyList()) }
   var isLoading by remember(docId) { mutableStateOf(true) }
+  var isRefreshingFromDrive by remember(docId) { mutableStateOf(false) }
+  var reloadTrigger by remember(docId) { mutableIntStateOf(0) }
+
+  // PC-Layout .docx viewer states
+  var pcDocument by remember(docId) { mutableStateOf<DocxPcDocument?>(null) }
+  var isPcEditMode by rememberSaveable(docId) { mutableStateOf(false) }
+  var legacyDocMessage by remember(docId) { mutableStateOf<String?>(null) }
+  var invalidOrHtmlError by remember(docId) { mutableStateOf<Pair<String, Boolean>?>(null) }
+
   var selectedTab by remember { mutableStateOf("Home") }
   var isRibbonExpanded by remember { mutableStateOf(true) }
   var activeParagraphIndex by remember { mutableIntStateOf(0) }
@@ -253,17 +274,75 @@ fun WordEditorScreen(
   var showNewBlankConfirm by remember { mutableStateOf(false) }
   var showFontPickerDialog by remember { mutableStateOf(false) }
 
-  LaunchedEffect(docId) {
+  // Automatically clean up extracted Word media cache folder when leaving the document
+  DisposableEffect(pcDocument?.mediaCacheDirPath) {
+    val activeCachePath = pcDocument?.mediaCacheDirPath
+    onDispose {
+      DocxPcParser.cleanupMediaCacheDir(activeCachePath, context.cacheDir)
+    }
+  }
+
+  LaunchedEffect(docId, reloadTrigger) {
+    isLoading = true
+    invalidOrHtmlError = null
     val doc = loadDocument(docId)
     document = doc
-    val loaded = if (doc?.localOfflinePath != null) {
-      withContext(Dispatchers.IO) {
-        OfficeXmlCodec.readWordFile(File(doc.localOfflinePath))
+
+    val (parseOutcome, loadedParagraphs) = withContext(Dispatchers.IO) {
+      val file = doc?.localOfflinePath?.let { File(it) }
+      if (file != null && file.exists()) {
+        val nameLower = (doc.title + " " + file.name).lowercase(Locale.US)
+        val isPlainText = nameLower.endsWith(".txt") || nameLower.endsWith(".text") ||
+          nameLower.endsWith(".md") || nameLower.endsWith(".markdown") ||
+          nameLower.endsWith(".log") || nameLower.endsWith(".rtf")
+        if (isPlainText) {
+          null to OfficeXmlCodec.readWordFile(file)
+        } else {
+          val parsed = DocxPcParser.parseDocxFile(
+            file = file,
+            appCacheDir = context.cacheDir,
+            titleHint = doc.title,
+          )
+          val editable = when (parsed) {
+            is DocxParseResult.Success, is DocxParseResult.LegacyDoc -> OfficeXmlCodec.readWordFile(file)
+            else -> listOf(WordParagraph(id = "p_0", text = ""))
+          }
+          parsed to editable
+        }
+      } else {
+        null to listOf(WordParagraph(id = "p_0", text = ""))
       }
-    } else {
-      listOf(WordParagraph(id = "p_0", text = ""))
     }
-    paragraphs = loaded.ifEmpty { listOf(WordParagraph(id = "p_0", text = "")) }
+
+    when (parseOutcome) {
+      is DocxParseResult.Success -> {
+        pcDocument = parseOutcome.document
+        invalidOrHtmlError = null
+        if (reloadTrigger == 0) {
+          // Open newly created blank docs in Editor mode; existing/Drive/shared .docx in PC Word Viewer
+          isPcEditMode = doc?.id?.startsWith("local_new_") == true
+        }
+      }
+      is DocxParseResult.LegacyDoc -> {
+        pcDocument = null
+        legacyDocMessage = parseOutcome.message
+        isPcEditMode = true
+      }
+      is DocxParseResult.InvalidOrHtml -> {
+        pcDocument = null
+        invalidOrHtmlError = parseOutcome.message to parseOutcome.looksLikeHtml
+      }
+      is DocxParseResult.Error -> {
+        pcDocument = null
+        invalidOrHtmlError = parseOutcome.message to false
+      }
+      null -> {
+        pcDocument = null
+        isPcEditMode = true
+      }
+    }
+
+    paragraphs = loadedParagraphs.ifEmpty { listOf(WordParagraph(id = "p_0", text = "")) }
     isLoading = false
   }
 
@@ -367,6 +446,180 @@ fun WordEditorScreen(
     }
   }
 
+  // Loading indicator while decoding .docx on Dispatchers.IO
+  if (isLoading) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(MaterialTheme.colorScheme.background),
+      contentAlignment = Alignment.Center,
+    ) {
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.padding(horizontal = 32.dp),
+      ) {
+        CircularProgressIndicator(color = DocBlue)
+        Text(
+          text = "Đang giải mã văn bản Word chuẩn PC...",
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          textAlign = TextAlign.Center,
+        )
+        LinearProgressIndicator(
+          color = DocBlue,
+          modifier = Modifier.fillMaxWidth(0.65f),
+        )
+      }
+    }
+    return
+  }
+
+  // Friendly Vietnamese error screen when ZIP magic check fails or Google Drive returned HTML
+  invalidOrHtmlError?.let { (errMsg, looksLikeHtml) ->
+    Scaffold(
+      topBar = {
+        TopAppBar(
+          title = { Text(document?.title ?: "Word", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+          navigationIcon = {
+            IconButton(onClick = onBack, modifier = Modifier.minimumInteractiveComponentSize()) {
+              Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Quay lại")
+            }
+          },
+        )
+      },
+    ) { pad ->
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .padding(pad)
+          .padding(24.dp),
+        contentAlignment = Alignment.Center,
+      ) {
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.WarningAmber,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.error,
+            modifier = Modifier.size(48.dp),
+          )
+          Text(
+            text = if (looksLikeHtml) "Không thể tải tệp Word từ Google Drive" else "Không thể đọc tệp Word",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center,
+          )
+          Text(
+            text = errMsg,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+          )
+          Spacer(modifier = Modifier.height(6.dp))
+          Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (looksLikeHtml) {
+              Button(onClick = onRequestGoogleSignIn) {
+                Text("Đăng nhập Google")
+              }
+            }
+            val curDoc = document
+            if (curDoc != null && onRefreshFromDrive != null &&
+              (!curDoc.driveFileId.isNullOrBlank() || SharedLinkParser.isTrustedWebViewUrl(curDoc.uriOrUrl))
+            ) {
+              OutlinedButton(
+                onClick = {
+                  scope.launch {
+                    isRefreshingFromDrive = true
+                    val res = onRefreshFromDrive(curDoc)
+                    isRefreshingFromDrive = false
+                    if (res.isSuccess) {
+                      reloadTrigger += 1
+                    }
+                  }
+                },
+              ) {
+                Text("Thử tải lại")
+              }
+            }
+          }
+          val curDoc = document
+          if (curDoc != null && SharedLinkParser.isTrustedWebViewUrl(curDoc.uriOrUrl)) {
+            TextButton(
+              onClick = { onOpenSourceWebUrl(curDoc.uriOrUrl, curDoc.title, curDoc.driveFileId) },
+            ) {
+              Text("Mở bằng trình xem Web")
+            }
+          }
+        }
+      }
+    }
+    return
+  }
+
+  // Default PC-Layout / Mobile-Reflow Viewer for .docx files
+  val activePcDoc = pcDocument
+  if (activePcDoc != null && !isPcEditMode) {
+    DocxPcViewerScreen(
+      document = document,
+      pcDocument = activePcDoc,
+      isRefreshingFromDrive = isRefreshingFromDrive,
+      onRefreshFromDrive = document?.let { curDoc ->
+        onRefreshFromDrive?.let { refresher ->
+          {
+            scope.launch {
+              isRefreshingFromDrive = true
+              val res = refresher(curDoc)
+              isRefreshingFromDrive = false
+              if (res.isSuccess) {
+                reloadTrigger += 1
+              }
+            }
+          }
+        }
+      },
+      onOpenGoogleDocLink = onOpenGoogleDocLink,
+      onSwitchToEditor = { isPcEditMode = true },
+      onBack = onBack,
+      onShare = onShare,
+    )
+    return
+  }
+
+  // Polite Vietnamese dialog for legacy Word 97-2003 (.doc OLE2) format
+  legacyDocMessage?.let { msg ->
+    AlertDialog(
+      onDismissRequest = { legacyDocMessage = null },
+      icon = {
+        Icon(
+          imageVector = Icons.Rounded.Info,
+          contentDescription = null,
+          tint = DocBlue,
+        )
+      },
+      title = {
+        Text(
+          text = "Định dạng Word cũ (.doc 97–2003)",
+          style = MaterialTheme.typography.titleMedium,
+          fontWeight = FontWeight.Bold,
+        )
+      },
+      text = {
+        Text(
+          text = msg,
+          style = MaterialTheme.typography.bodyMedium,
+        )
+      },
+      confirmButton = {
+        Button(onClick = { legacyDocMessage = null }) {
+          Text("Đã hiểu, xem nội dung văn bản")
+        }
+      },
+    )
+  }
+
   Scaffold(
     topBar = {
       TopAppBar(
@@ -409,6 +662,25 @@ fun WordEditorScreen(
           }
         },
         actions = {
+          if (pcDocument != null) {
+            IconButton(
+              onClick = {
+                if (isDirty) {
+                  document?.let {
+                    onSaveDocument(it, paragraphs)
+                    isDirty = false
+                  }
+                  reloadTrigger += 1
+                }
+                isPcEditMode = false
+              },
+              modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("word_switch_to_pc_viewer"),
+            ) {
+              Icon(Icons.Rounded.Visibility, contentDescription = "Xem chuẩn Trang in PC")
+            }
+          }
           IconButton(
             onClick = {
               if (undoStack.isNotEmpty()) {

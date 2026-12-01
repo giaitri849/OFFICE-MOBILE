@@ -46,6 +46,14 @@ interface GoogleDriveApi {
     @Query("fields") fields: String = "id, name, mimeType, size, modifiedTime, webViewLink, iconLink",
   ): DriveFileDto
 
+  @GET("drive/v3/files/{fileId}")
+  suspend fun getFileMetadata(
+    @Header("Authorization") bearerToken: String,
+    @Path("fileId") fileId: String,
+    @Query("fields") fields: String = "id, name, mimeType, size, modifiedTime, webViewLink, iconLink",
+    @Query("supportsAllDrives") supportsAllDrives: Boolean = true,
+  ): DriveFileDto
+
   @Streaming
   @GET("drive/v3/files/{fileId}?alt=media")
   suspend fun downloadMedia(

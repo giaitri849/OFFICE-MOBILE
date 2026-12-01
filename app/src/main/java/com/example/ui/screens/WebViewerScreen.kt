@@ -2,14 +2,20 @@ package com.example.ui.screens
 
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
+import android.os.Build
+import android.view.View
+import android.view.ViewGroup
 import android.webkit.CookieManager
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -23,34 +29,39 @@ import androidx.compose.material.icons.rounded.DownloadForOffline
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.Button
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.R
 import com.example.data.model.DocumentType
 import com.example.data.util.SharedLinkParser
+import com.example.ui.components.WebViewSafety
 
 private const val DESKTOP_CHROME_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
@@ -67,21 +78,18 @@ fun WebViewerScreen(
   onOpenInExternalApp: (String) -> Unit,
   onDownloadOffline: (() -> Unit)? = null,
 ) {
+  val context = LocalContext.current
   val isAllowedUrl = remember(url) { SharedLinkParser.isTrustedWebViewUrl(url) }
   var progress by remember { mutableIntStateOf(0) }
   var isLoading by remember { mutableStateOf(true) }
-  var desktopMode by remember(docType) {
-    mutableStateOf(docType == DocumentType.SHEET || docType == DocumentType.SLIDE)
-  }
+  var desktopMode by remember(docType) { mutableStateOf(false) }
   var defaultUserAgent by remember { mutableStateOf<String?>(null) }
   var webViewRef by remember { mutableStateOf<WebView?>(null) }
-
-  DisposableEffect(Unit) {
-    onDispose {
-      webViewRef?.stopLoading()
-      webViewRef?.destroy()
-      webViewRef = null
-    }
+  var lastRequestedUrl by remember(url) { mutableStateOf<String?>(null) }
+  var showRecoveryFallback by remember(url) { mutableStateOf(false) }
+  var webViewInstanceKey by remember(url) { mutableIntStateOf(0) }
+  var useSoftwareLayer by remember(url) {
+    mutableStateOf(WebViewSafety.shouldUseSoftwareLayer(context))
   }
 
   Scaffold(
@@ -153,7 +161,16 @@ fun WebViewerScreen(
             }
           }
           IconButton(
-            onClick = { webViewRef?.reload() },
+            onClick = {
+              if (showRecoveryFallback) {
+                showRecoveryFallback = false
+                useSoftwareLayer = true
+                lastRequestedUrl = null
+                webViewInstanceKey += 1
+              } else {
+                webViewRef?.reload()
+              }
+            },
             modifier = Modifier.minimumInteractiveComponentSize(),
           ) {
             Icon(Icons.Rounded.Refresh, contentDescription = "Tải lại")
@@ -178,7 +195,7 @@ fun WebViewerScreen(
         .fillMaxSize()
         .padding(innerPadding),
     ) {
-      if (isAllowedUrl && isLoading && progress < 100) {
+      if (isAllowedUrl && !showRecoveryFallback && isLoading && progress < 100) {
         LinearProgressIndicator(
           progress = { (progress / 100f).coerceIn(0.05f, 1f) },
           modifier = Modifier.fillMaxWidth(),
@@ -215,74 +232,162 @@ fun WebViewerScreen(
             }
           }
         }
-      } else {
-        AndroidView(
+      } else if (showRecoveryFallback) {
+        Box(
           modifier = Modifier
             .fillMaxSize()
-            .testTag("google_docs_webview"),
-          factory = { context ->
-            WebView(context).apply {
-              CookieManager.getInstance().setAcceptCookie(true)
-              CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
-              defaultUserAgent = settings.userAgentString
-              settings.apply {
-                javaScriptEnabled = true
-                domStorageEnabled = true
-                databaseEnabled = true
-                allowFileAccess = false
-                allowContentAccess = false
-                loadWithOverviewMode = true
-                useWideViewPort = true
-                layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
-                setSupportZoom(true)
-                builtInZoomControls = true
-                displayZoomControls = false
-                mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
-                if (desktopMode) {
-                  userAgentString = DESKTOP_CHROME_USER_AGENT
-                }
+            .padding(24.dp),
+          contentAlignment = Alignment.Center,
+        ) {
+          Column(horizontalAlignment = Alignment.CenterHorizontally) {
+            Icon(
+              imageVector = Icons.Rounded.WarningAmber,
+              contentDescription = null,
+              tint = MaterialTheme.colorScheme.error,
+            )
+            Spacer(modifier = Modifier.height(12.dp))
+            Text(
+              text = "Trình hiển thị web vừa tự khôi phục",
+              style = MaterialTheme.typography.titleMedium,
+            )
+            Spacer(modifier = Modifier.height(6.dp))
+            Text(
+              text = "Trang tài liệu trực tuyến cần nhiều bộ nhớ hơn mức thiết bị hiện có. Bạn có thể tải lại ở chế độ nhẹ hoặc mở bằng trình duyệt.",
+              style = MaterialTheme.typography.bodyMedium,
+              color = MaterialTheme.colorScheme.onSurfaceVariant,
+              textAlign = TextAlign.Center,
+            )
+            Spacer(modifier = Modifier.height(16.dp))
+            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+              OutlinedButton(
+                onClick = {
+                  desktopMode = false
+                  useSoftwareLayer = true
+                  showRecoveryFallback = false
+                  lastRequestedUrl = null
+                  webViewInstanceKey += 1
+                },
+              ) {
+                Text("Tải lại chế độ nhẹ")
               }
-              webChromeClient = object : WebChromeClient() {
-                override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                  progress = newProgress
-                  isLoading = newProgress < 100
-                }
+              Button(onClick = { onOpenInExternalApp(url) }) {
+                Text("Mở bằng trình duyệt")
               }
-              webViewClient = object : WebViewClient() {
-                override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                  isLoading = true
+            }
+          }
+        }
+      } else {
+        key(webViewInstanceKey) {
+          AndroidView(
+            modifier = Modifier
+              .fillMaxSize()
+              .testTag("google_docs_webview"),
+            factory = { ctx ->
+              WebView(ctx).apply {
+                layoutParams = ViewGroup.LayoutParams(
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                  ViewGroup.LayoutParams.MATCH_PARENT,
+                )
+                WebViewSafety.configureRendererSafety(this, useSoftwareLayer)
+                runCatching {
+                  CookieManager.getInstance().setAcceptCookie(true)
+                  CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
                 }
-
-                override fun onPageFinished(view: WebView?, url: String?) {
-                  isLoading = false
-                }
-
-                override fun shouldOverrideUrlLoading(
-                  view: WebView?,
-                  request: WebResourceRequest?,
-                ): Boolean {
-                  val target = request?.url?.toString() ?: return true
-                  if (SharedLinkParser.isTrustedWebViewUrl(target) ||
-                    target.contains(".google.com/") ||
-                    target.contains("accounts.google.com")
-                  ) {
-                    return false
+                defaultUserAgent = settings.userAgentString
+                settings.apply {
+                  javaScriptEnabled = true
+                  domStorageEnabled = true
+                  databaseEnabled = false
+                  allowFileAccess = false
+                  allowContentAccess = false
+                  mediaPlaybackRequiresUserGesture = true
+                  loadWithOverviewMode = true
+                  useWideViewPort = true
+                  layoutAlgorithm = WebSettings.LayoutAlgorithm.TEXT_AUTOSIZING
+                  setSupportZoom(true)
+                  builtInZoomControls = true
+                  displayZoomControls = false
+                  mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
+                  if (desktopMode) {
+                    userAgentString = DESKTOP_CHROME_USER_AGENT
                   }
-                  onOpenInExternalApp(target)
-                  return true
                 }
+                webChromeClient = object : WebChromeClient() {
+                  override fun onProgressChanged(view: WebView?, newProgress: Int) {
+                    progress = newProgress
+                    isLoading = newProgress < 100
+                  }
+                }
+                webViewClient = object : WebViewClient() {
+                  override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                    isLoading = true
+                  }
+
+                  override fun onPageFinished(view: WebView?, url: String?) {
+                    isLoading = false
+                  }
+
+                  override fun shouldOverrideUrlLoading(
+                    view: WebView?,
+                    request: WebResourceRequest?,
+                  ): Boolean {
+                    val target = request?.url?.toString() ?: return true
+                    if (SharedLinkParser.isTrustedWebViewUrl(target) ||
+                      target.contains(".google.com/") ||
+                      target.contains("accounts.google.com")
+                    ) {
+                      return false
+                    }
+                    onOpenInExternalApp(target)
+                    return true
+                  }
+
+                  override fun onRenderProcessGone(
+                    view: WebView?,
+                    detail: RenderProcessGoneDetail?,
+                  ): Boolean {
+                    val wasSoftware = useSoftwareLayer
+                    WebViewSafety.recordRendererCrash()
+                    view?.let { deadView ->
+                      if (webViewRef === deadView) {
+                        webViewRef = null
+                      }
+                      WebViewSafety.safeDestroyWebView(deadView, rendererAlreadyGone = true)
+                    }
+                    isLoading = false
+                    desktopMode = false
+                    lastRequestedUrl = null
+                    if (wasSoftware) {
+                      showRecoveryFallback = true
+                    } else {
+                      useSoftwareLayer = true
+                      webViewInstanceKey += 1
+                    }
+                    return true
+                  }
+                }
+                lastRequestedUrl = url
+                loadUrl(url)
+                webViewRef = this
               }
-              loadUrl(url)
-              webViewRef = this
-            }
-          },
-          update = { view ->
-            if (view.url != url) {
-              view.loadUrl(url)
-            }
-          },
-        )
+            },
+            update = { view ->
+              // Only reload when the requested input URL genuinely changes (not on redirects or progress updates)
+              if (lastRequestedUrl != url) {
+                lastRequestedUrl = url
+                view.loadUrl(url)
+              }
+            },
+            onRelease = { view ->
+              if (webViewRef === view) {
+                webViewRef = null
+              }
+              WebViewSafety.safeDestroyWebView(view, rendererAlreadyGone = false)
+            },
+          )
+        }
       }
     }
   }
 }
+

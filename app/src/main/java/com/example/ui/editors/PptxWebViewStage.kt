@@ -1,0 +1,740 @@
+package com.example.ui.editors
+
+import android.annotation.SuppressLint
+import android.graphics.Color as AndroidColor
+import android.os.Build
+import android.os.Handler
+import android.os.Looper
+import android.view.View
+import android.view.ViewGroup
+import android.webkit.JavascriptInterface
+import android.webkit.RenderProcessGoneDetail
+import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
+import android.webkit.WebView
+import android.webkit.WebViewClient
+import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.foundation.gestures.detectTransformGestures
+import androidx.compose.foundation.layout.Arrangement
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.BoxWithConstraints
+import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.aspectRatio
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
+import androidx.compose.material3.Text
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.Alignment
+import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.rotate
+import androidx.compose.ui.graphics.Brush
+import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.text.font.FontStyle
+import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.dp
+import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
+import androidx.compose.ui.platform.LocalContext
+import coil.compose.AsyncImage
+import com.example.data.util.PptxBackground
+import com.example.data.util.PptxDeckDocument
+import com.example.data.util.PptxFill
+import com.example.data.util.PptxHtmlRenderer
+import com.example.data.util.PptxImageElement
+import com.example.data.util.PptxShapeElement
+import com.example.data.util.PptxSlidePage
+import com.example.data.util.PptxTableElement
+import com.example.ui.components.WebViewSafety
+import com.example.ui.theme.SlideOrange
+import java.io.ByteArrayInputStream
+import java.io.File
+import java.io.FileInputStream
+import java.util.concurrent.atomic.AtomicReference
+
+private const val PPTX_LOCAL_PAGE_URL = "${PptxHtmlRenderer.LOCAL_BASE_URL}slide.html"
+
+private class PptxJsBridge(
+  private val onSwipeNextCb: () -> Unit,
+  private val onSwipePrevCb: () -> Unit,
+  private val onTapLeftCb: () -> Unit,
+  private val onTapRightCb: () -> Unit,
+  private val onTapCenterCb: () -> Unit,
+  private val onZoomChangedCb: (Float) -> Unit,
+) {
+  private val mainHandler = Handler(Looper.getMainLooper())
+
+  @JavascriptInterface
+  fun onSwipeNext() {
+    mainHandler.post { onSwipeNextCb() }
+  }
+
+  @JavascriptInterface
+  fun onSwipePrev() {
+    mainHandler.post { onSwipePrevCb() }
+  }
+
+  @JavascriptInterface
+  fun onTapLeft() {
+    mainHandler.post { onTapLeftCb() }
+  }
+
+  @JavascriptInterface
+  fun onTapRight() {
+    mainHandler.post { onTapRightCb() }
+  }
+
+  @JavascriptInterface
+  fun onTapCenter() {
+    mainHandler.post { onTapCenterCb() }
+  }
+
+  @JavascriptInterface
+  fun onZoomChanged(scale: Float) {
+    mainHandler.post { onZoomChangedCb(scale) }
+  }
+}
+
+/**
+ * 100% offline Android WebView slide stage.
+ * Serves HTML and extracted ppt/media/ files exclusively via shouldInterceptRequest on https://pptx.local/
+ * and blocks all external network requests.
+ * Automatically recovers from Chromium renderer process crashes via WebViewSafety -> native Compose fallback.
+ */
+@SuppressLint("SetJavaScriptEnabled")
+@Composable
+fun PptxWebViewStage(
+  deck: PptxDeckDocument,
+  slideIndex: Int,
+  isSlideshow: Boolean,
+  stageBackgroundHex: String,
+  transitionDirection: Int,
+  resetZoomSignal: Int = 0,
+  modifier: Modifier = Modifier,
+  onSwipeNext: () -> Unit = {},
+  onSwipePrev: () -> Unit = {},
+  onTapLeft: () -> Unit = {},
+  onTapRight: () -> Unit = {},
+  onTapCenter: () -> Unit = {},
+  onZoomChanged: (Float) -> Unit = {},
+) {
+  val context = LocalContext.current
+  val latestSwipeNext by rememberUpdatedState(onSwipeNext)
+  val latestSwipePrev by rememberUpdatedState(onSwipePrev)
+  val latestTapLeft by rememberUpdatedState(onTapLeft)
+  val latestTapRight by rememberUpdatedState(onTapRight)
+  val latestTapCenter by rememberUpdatedState(onTapCenter)
+  val latestZoomChanged by rememberUpdatedState(onZoomChanged)
+
+  val slide = deck.slides.getOrNull(slideIndex) ?: return
+  val htmlContent = remember(deck, slideIndex, isSlideshow, stageBackgroundHex, transitionDirection) {
+    PptxHtmlRenderer.renderSlideDocument(
+      deck = deck,
+      slide = slide,
+      isSlideshow = isSlideshow,
+      stageBackgroundHex = stageBackgroundHex,
+      transitionDirection = transitionDirection,
+    )
+  }
+  val htmlRef = remember { AtomicReference(htmlContent) }
+  htmlRef.set(htmlContent)
+
+  var webViewRef by remember { mutableStateOf<WebView?>(null) }
+  var webViewInstanceKey by remember(deck.cacheDirPath) { mutableIntStateOf(0) }
+  var useSoftwareLayer by remember(deck.cacheDirPath) {
+    mutableStateOf(WebViewSafety.shouldUseSoftwareLayer(context))
+  }
+  var useNativeFallback by remember(deck.cacheDirPath) {
+    mutableStateOf(WebViewSafety.shouldPreferNativeFallback())
+  }
+
+  // If Chromium's renderer crashes in software mode or repeatedly in this session, fall back seamlessly
+  // to an exact-ratio native Jetpack Compose PC-layout renderer so the slide is always visible.
+  if (useNativeFallback) {
+    PptxNativeComposeFallbackStage(
+      deck = deck,
+      slide = slide,
+      isSlideshow = isSlideshow,
+      stageBackgroundHex = stageBackgroundHex,
+      resetZoomSignal = resetZoomSignal,
+      modifier = modifier,
+      onSwipeNext = latestSwipeNext,
+      onSwipePrev = latestSwipePrev,
+      onTapLeft = latestTapLeft,
+      onTapRight = latestTapRight,
+      onTapCenter = latestTapCenter,
+      onZoomChanged = latestZoomChanged,
+    )
+    return
+  }
+
+  LaunchedEffect(resetZoomSignal) {
+    if (resetZoomSignal > 0) {
+      runCatching {
+        webViewRef?.evaluateJavascript("window.resetSlideZoom && window.resetSlideZoom();", null)
+      }
+    }
+  }
+
+  key(webViewInstanceKey) {
+    AndroidView(
+      modifier = modifier,
+      factory = { ctx ->
+        WebView(ctx).apply {
+          layoutParams = ViewGroup.LayoutParams(
+            ViewGroup.LayoutParams.MATCH_PARENT,
+            ViewGroup.LayoutParams.MATCH_PARENT,
+          )
+          WebViewSafety.configureRendererSafety(this, useSoftwareLayer)
+          setBackgroundColor(runCatching { AndroidColor.parseColor(stageBackgroundHex) }.getOrDefault(AndroidColor.BLACK))
+          isHorizontalScrollBarEnabled = false
+          isVerticalScrollBarEnabled = false
+          overScrollMode = WebView.OVER_SCROLL_NEVER
+
+          settings.apply {
+            javaScriptEnabled = true
+            allowFileAccess = false
+            allowContentAccess = false
+            @Suppress("DEPRECATION")
+            allowFileAccessFromFileURLs = false
+            @Suppress("DEPRECATION")
+            allowUniversalAccessFromFileURLs = false
+            domStorageEnabled = false
+            databaseEnabled = false
+            setSupportZoom(false)
+            builtInZoomControls = false
+            displayZoomControls = false
+            useWideViewPort = false
+            loadWithOverviewMode = false
+            loadsImagesAutomatically = true
+          }
+
+          addJavascriptInterface(
+            PptxJsBridge(
+              onSwipeNextCb = { latestSwipeNext() },
+              onSwipePrevCb = { latestSwipePrev() },
+              onTapLeftCb = { latestTapLeft() },
+              onTapRightCb = { latestTapRight() },
+              onTapCenterCb = { latestTapCenter() },
+              onZoomChangedCb = { latestZoomChanged(it) },
+            ),
+            "AndroidBridge",
+          )
+
+          val cacheRoot = deck.cacheDirPath?.let { File(it).canonicalFile }
+          webViewClient = object : WebViewClient() {
+            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+
+            override fun shouldInterceptRequest(
+              view: WebView?,
+              request: WebResourceRequest?,
+            ): WebResourceResponse? {
+              val url = request?.url?.toString().orEmpty()
+              if (url.startsWith(PPTX_LOCAL_PAGE_URL)) {
+                val bytes = htmlRef.get().toByteArray(Charsets.UTF_8)
+                return WebResourceResponse(
+                  "text/html",
+                  "UTF-8",
+                  200,
+                  "OK",
+                  mapOf("Cache-Control" to "no-store"),
+                  ByteArrayInputStream(bytes),
+                )
+              }
+              if (url.startsWith(PptxHtmlRenderer.LOCAL_MEDIA_PREFIX) && cacheRoot != null) {
+                val fileName = url.removePrefix(PptxHtmlRenderer.LOCAL_MEDIA_PREFIX).substringBefore('?')
+                if (fileName.isNotBlank() && !fileName.contains("..") && !fileName.contains('/')) {
+                  val target = runCatching { File(cacheRoot, fileName).canonicalFile }.getOrNull()
+                  if (target != null && target.exists() && target.path.startsWith(cacheRoot.path)) {
+                    val mime = mimeTypeForMedia(target.name)
+                    return runCatching {
+                      WebResourceResponse(mime, null, FileInputStream(target))
+                    }.getOrNull()
+                  }
+                }
+                return WebResourceResponse("text/plain", "UTF-8", 404, "Not Found", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+              }
+              if (url == PptxHtmlRenderer.LOCAL_BASE_URL || url.startsWith("data:") || url == "about:blank") {
+                return null
+              }
+              if (url.startsWith(PptxHtmlRenderer.LOCAL_BASE_URL)) {
+                return WebResourceResponse("text/plain", "UTF-8", 204, "No Content", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+              }
+              return WebResourceResponse("text/plain", "UTF-8", 403, "Offline Only", emptyMap(), ByteArrayInputStream(ByteArray(0)))
+            }
+
+            override fun onRenderProcessGone(
+              view: WebView?,
+              detail: RenderProcessGoneDetail?,
+            ): Boolean {
+              val wasSoftware = useSoftwareLayer
+              WebViewSafety.recordRendererCrash()
+              view?.let { deadView ->
+                if (webViewRef === deadView) webViewRef = null
+                WebViewSafety.safeDestroyWebView(deadView, jsBridgeName = "AndroidBridge", rendererAlreadyGone = true)
+              }
+              if (wasSoftware || WebViewSafety.shouldPreferNativeFallback()) {
+                useNativeFallback = true
+              } else {
+                useSoftwareLayer = true
+                webViewInstanceKey += 1
+              }
+              return true
+            }
+          }
+
+          webViewRef = this
+          tag = htmlContent
+          loadUrl("$PPTX_LOCAL_PAGE_URL?v=${htmlContent.hashCode()}")
+        }
+      },
+      update = { wv ->
+        if (wv.tag != htmlContent) {
+          wv.tag = htmlContent
+          wv.setBackgroundColor(runCatching { AndroidColor.parseColor(stageBackgroundHex) }.getOrDefault(AndroidColor.BLACK))
+          wv.loadUrl("$PPTX_LOCAL_PAGE_URL?v=${htmlContent.hashCode()}")
+        }
+      },
+      onRelease = { wv ->
+        if (webViewRef === wv) webViewRef = null
+        WebViewSafety.safeDestroyWebView(wv, jsBridgeName = "AndroidBridge", rendererAlreadyGone = false)
+      },
+    )
+  }
+}
+
+/**
+ * Resilient pure-Compose exact-ratio PC-layout fallback stage used automatically if the device's
+ * Chromium WebView renderer process crashes repeatedly.
+ */
+@Composable
+private fun PptxNativeComposeFallbackStage(
+  deck: PptxDeckDocument,
+  slide: PptxSlidePage,
+  isSlideshow: Boolean,
+  stageBackgroundHex: String,
+  resetZoomSignal: Int,
+  modifier: Modifier = Modifier,
+  onSwipeNext: () -> Unit,
+  onSwipePrev: () -> Unit,
+  onTapLeft: () -> Unit,
+  onTapRight: () -> Unit,
+  onTapCenter: () -> Unit,
+  onZoomChanged: (Float) -> Unit,
+) {
+  var scale by remember(slide.slideNumber) { mutableFloatStateOf(1f) }
+  var offsetX by remember(slide.slideNumber) { mutableFloatStateOf(0f) }
+  var offsetY by remember(slide.slideNumber) { mutableFloatStateOf(0f) }
+  var dragAccumulator by remember { mutableFloatStateOf(0f) }
+
+  LaunchedEffect(resetZoomSignal) {
+    if (resetZoomSignal > 0) {
+      scale = 1f
+      offsetX = 0f
+      offsetY = 0f
+      onZoomChanged(1f)
+    }
+  }
+
+  val slideW = deck.slideWidthEmu.coerceAtLeast(1L).toFloat()
+  val slideH = deck.slideHeightEmu.coerceAtLeast(1L).toFloat()
+  val stageBg = parsePptxThumbColor(stageBackgroundHex, Color.Black)
+
+  Box(
+    modifier = modifier
+      .background(stageBg)
+      .pointerInput(isSlideshow, slide.slideNumber) {
+        detectTapGestures(
+          onDoubleTap = {
+            if (!isSlideshow) {
+              scale = if (scale > 1.15f) 1f else 2f
+              if (scale == 1f) {
+                offsetX = 0f
+                offsetY = 0f
+              }
+              onZoomChanged(scale)
+            }
+          },
+          onTap = { pt ->
+            if (isSlideshow) {
+              val ratio = pt.x / size.width.coerceAtLeast(1).toFloat()
+              when {
+                ratio < 0.28f -> onTapLeft()
+                ratio > 0.72f -> onTapRight()
+                else -> onTapCenter()
+              }
+            }
+          },
+        )
+      }
+      .pointerInput(slide.slideNumber) {
+        detectTransformGestures { _, pan, zoom, _ ->
+          val newScale = (scale * zoom).coerceIn(1f, 4f)
+          if (newScale != scale) {
+            scale = newScale
+            onZoomChanged(newScale)
+          }
+          if (scale > 1.03f) {
+            offsetX += pan.x
+            offsetY += pan.y
+          } else {
+            offsetX = 0f
+            offsetY = 0f
+          }
+        }
+      }
+      .pointerInput(slide.slideNumber) {
+        detectHorizontalDragGestures(
+          onDragStart = { dragAccumulator = 0f },
+          onHorizontalDrag = { _, dragAmount ->
+            if (scale <= 1.05f) dragAccumulator += dragAmount
+          },
+          onDragEnd = {
+            if (scale <= 1.05f) {
+              if (dragAccumulator < -70f) onSwipeNext()
+              else if (dragAccumulator > 70f) onSwipePrev()
+            }
+            dragAccumulator = 0f
+          },
+        )
+      },
+    contentAlignment = Alignment.Center,
+  ) {
+    BoxWithConstraints(
+      modifier = Modifier
+        .fillMaxSize()
+        .padding(if (isSlideshow) 0.dp else 8.dp),
+      contentAlignment = Alignment.Center,
+    ) {
+      val containerW = maxWidth
+      val containerH = maxHeight
+      val aspect = deck.aspectRatio.coerceIn(0.5f, 3f)
+      val slideBoxMod = if (containerW / containerH.coerceAtLeast(1.dp) > aspect) {
+        Modifier.fillMaxHeight().aspectRatio(aspect)
+      } else {
+        Modifier.fillMaxWidth().aspectRatio(aspect)
+      }
+
+      BoxWithConstraints(
+        modifier = slideBoxMod
+          .graphicsLayer {
+            scaleX = scale
+            scaleY = scale
+            translationX = offsetX
+            translationY = offsetY
+          }
+          .clip(RoundedCornerShape(if (isSlideshow) 0.dp else 3.dp)),
+      ) {
+        val boxW = maxWidth
+        val boxH = maxHeight
+        val fontScale = (boxW.value / deck.canvasWidthPx.toFloat()).coerceIn(0.25f, 2f)
+
+        // Background
+        when (val bg = slide.background) {
+          is PptxBackground.Solid -> Box(Modifier.fillMaxSize().background(parsePptxThumbColor(bg.hexColor, Color.White)))
+          is PptxBackground.Gradient -> {
+            val colors = bg.stops.map { parsePptxThumbColor(it.hexColor, Color.White) }
+            val brush = if (colors.size >= 2) Brush.linearGradient(colors) else Brush.linearGradient(listOf(Color.White, Color(0xFFF1F5F9)))
+            Box(Modifier.fillMaxSize().background(brush))
+          }
+          is PptxBackground.Image -> {
+            Box(Modifier.fillMaxSize().background(parsePptxThumbColor(bg.fallbackHex, Color.White)))
+            val imgFile = deck.cacheDirPath?.let { File(it, bg.mediaFileName) }
+            if (imgFile != null && imgFile.exists()) {
+              AsyncImage(model = imgFile, contentDescription = null, contentScale = ContentScale.Crop, modifier = Modifier.fillMaxSize())
+            }
+          }
+        }
+
+        // Slide elements
+        slide.elements.forEach { el ->
+          val xFrac = (el.xEmu.toFloat() / slideW).coerceIn(-0.2f, 1.1f)
+          val yFrac = (el.yEmu.toFloat() / slideH).coerceIn(-0.2f, 1.1f)
+          val wFrac = (el.cxEmu.toFloat() / slideW).coerceIn(0.01f, 1.2f)
+          val hFrac = (el.cyEmu.toFloat() / slideH).coerceIn(0.01f, 1.2f)
+          val elMod = Modifier
+            .offset(x = boxW * xFrac, y = boxH * yFrac)
+            .size(width = boxW * wFrac, height = boxH * hFrac)
+            .rotate(el.rotationDeg)
+
+          when (el) {
+            is PptxImageElement -> {
+              val imgFile = deck.cacheDirPath?.let { File(it, el.mediaFileName) }
+              if (imgFile != null && imgFile.exists()) {
+                AsyncImage(
+                  model = imgFile,
+                  contentDescription = null,
+                  contentScale = ContentScale.FillBounds,
+                  modifier = elMod,
+                )
+              }
+            }
+            is PptxShapeElement -> {
+              val shapeClip = when (el.presetGeom) {
+                "ellipse", "oval" -> CircleShape
+                "roundRect" -> RoundedCornerShape(8.dp)
+                else -> RoundedCornerShape(0.dp)
+              }
+              val bgColor = when (val f = el.fill) {
+                is PptxFill.Solid -> parsePptxThumbColor(f.hexColor, Color.Transparent).copy(alpha = f.alpha)
+                is PptxFill.Gradient -> f.stops.firstOrNull()?.let { parsePptxThumbColor(it.hexColor, Color.Transparent) } ?: Color.Transparent
+                else -> Color.Transparent
+              }
+              val strokeCol = el.strokeColorHex?.let { parsePptxThumbColor(it, Color.Transparent) }
+              Box(
+                modifier = elMod
+                  .clip(shapeClip)
+                  .background(bgColor)
+                  .then(if (strokeCol != null && el.strokeWidthPt > 0f) Modifier.border(1.dp, strokeCol, shapeClip) else Modifier)
+                  .padding(2.dp),
+              ) {
+                Column(
+                  modifier = Modifier.fillMaxSize(),
+                  verticalArrangement = when (el.verticalAlign) {
+                    "middle" -> Arrangement.Center
+                    "bottom" -> Arrangement.Bottom
+                    else -> Arrangement.Top
+                  },
+                ) {
+                  el.paragraphs.forEach { p ->
+                    val text = p.runs.joinToString("") { if (it.isLineBreak) "\n" else it.text }
+                    val first = p.runs.firstOrNull()
+                    if (text.isNotEmpty() && first != null) {
+                      Text(
+                        text = (p.bulletChar?.let { "$it " }.orEmpty()) + text,
+                        color = parsePptxThumbColor(first.colorHex, Color(0xFF1F2937)),
+                        fontSize = (first.fontSizePt * 1.33f * fontScale).coerceIn(6f, 44f).sp,
+                        fontWeight = if (first.isBold) FontWeight.Bold else FontWeight.Normal,
+                        fontStyle = if (first.isItalic) FontStyle.Italic else FontStyle.Normal,
+                        textDecoration = if (first.isUnderline) TextDecoration.Underline else TextDecoration.None,
+                        textAlign = when (p.alignment) {
+                          "center" -> TextAlign.Center
+                          "right" -> TextAlign.End
+                          else -> TextAlign.Start
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                      )
+                    }
+                  }
+                }
+              }
+            }
+            is PptxTableElement -> {
+              Column(
+                modifier = elMod
+                  .border(0.8.dp, Color(0xFF94A3B8))
+                  .background(Color.White),
+              ) {
+                el.rows.forEach { row ->
+                  Row(modifier = Modifier.weight(1f).fillMaxWidth()) {
+                    row.cells.filter { !it.hMerge && !it.vMerge }.forEach { cell ->
+                      val cellBg = cell.fillHex?.let { parsePptxThumbColor(it, Color.White) } ?: Color.White
+                      val cellText = cell.paragraphs.joinToString("\n") { p -> p.runs.joinToString("") { it.text } }
+                      Box(
+                        modifier = Modifier
+                          .weight(cell.gridSpan.coerceAtLeast(1).toFloat())
+                          .fillMaxHeight()
+                          .background(cellBg)
+                          .border(0.5.dp, Color(0xFFCBD5E1))
+                          .padding(2.dp),
+                        contentAlignment = Alignment.CenterStart,
+                      ) {
+                        Text(
+                          text = cellText,
+                          fontSize = (11f * fontScale).coerceIn(6f, 20f).sp,
+                          color = Color(0xFF1E293B),
+                          maxLines = 3,
+                          overflow = TextOverflow.Ellipsis,
+                        )
+                      }
+                    }
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+private fun mimeTypeForMedia(name: String): String = when (name.substringAfterLast('.', "").lowercase()) {
+  "png" -> "image/png"
+  "jpg", "jpeg" -> "image/jpeg"
+  "webp" -> "image/webp"
+  "gif" -> "image/gif"
+  "svg" -> "image/svg+xml"
+  "bmp" -> "image/bmp"
+  else -> "application/octet-stream"
+}
+
+/**
+ * Lightweight, high-speed Compose miniature thumbnail preview for the Normal View Thumbnail Strip.
+ * Preserves slide aspect ratio, background, shapes, images, tables, and text without WebView overhead.
+ */
+@Composable
+fun PptxSlideThumbnailCard(
+  deck: PptxDeckDocument,
+  slide: PptxSlidePage,
+  index: Int,
+  isSelected: Boolean,
+  onClick: () -> Unit,
+  modifier: Modifier = Modifier,
+) {
+  val borderColor = if (isSelected) SlideOrange else MaterialTheme.colorScheme.outlineVariant
+  val borderWidth = if (isSelected) 2.5.dp else 1.dp
+  val slideW = deck.slideWidthEmu.coerceAtLeast(1L).toFloat()
+  val slideH = deck.slideHeightEmu.coerceAtLeast(1L).toFloat()
+
+  Surface(
+    modifier = modifier
+      .aspectRatio(deck.aspectRatio)
+      .clip(RoundedCornerShape(8.dp))
+      .clickable(onClick = onClick),
+    shape = RoundedCornerShape(8.dp),
+    border = BorderStroke(borderWidth, borderColor),
+    tonalElevation = if (isSelected) 4.dp else 1.dp,
+    shadowElevation = if (isSelected) 3.dp else 0.dp,
+  ) {
+    BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
+      val boxW = maxWidth
+      val boxH = maxHeight
+
+      // 1. Slide background
+      when (val bg = slide.background) {
+        is PptxBackground.Solid -> {
+          Box(
+            modifier = Modifier
+              .fillMaxSize()
+              .background(parsePptxThumbColor(bg.hexColor, Color.White))
+          )
+        }
+        is PptxBackground.Gradient -> {
+          val colors = bg.stops.map { parsePptxThumbColor(it.hexColor, Color.White) }
+          val brush = if (colors.size >= 2) Brush.linearGradient(colors) else Brush.linearGradient(listOf(Color.White, Color(0xFFF1F5F9)))
+          Box(modifier = Modifier.fillMaxSize().background(brush))
+        }
+        is PptxBackground.Image -> {
+          Box(modifier = Modifier.fillMaxSize().background(parsePptxThumbColor(bg.fallbackHex, Color.White)))
+          val imgFile = deck.cacheDirPath?.let { File(it, bg.mediaFileName) }
+          if (imgFile != null && imgFile.exists()) {
+            AsyncImage(
+              model = imgFile,
+              contentDescription = null,
+              contentScale = ContentScale.Crop,
+              modifier = Modifier.fillMaxSize(),
+            )
+          }
+        }
+      }
+
+      // 2. Miniature positioned elements (capped for ultra-fast scrolling)
+      slide.elements.take(18).forEach { el ->
+        val xFrac = (el.xEmu.toFloat() / slideW).coerceIn(-0.1f, 1f)
+        val yFrac = (el.yEmu.toFloat() / slideH).coerceIn(-0.1f, 1f)
+        val wFrac = (el.cxEmu.toFloat() / slideW).coerceIn(0.02f, 1.1f)
+        val hFrac = (el.cyEmu.toFloat() / slideH).coerceIn(0.02f, 1.1f)
+        val elMod = Modifier
+          .offset(x = boxW * xFrac, y = boxH * yFrac)
+          .size(width = boxW * wFrac, height = boxH * hFrac)
+
+        when (el) {
+          is PptxImageElement -> {
+            val imgFile = deck.cacheDirPath?.let { File(it, el.mediaFileName) }
+            if (imgFile != null && imgFile.exists()) {
+              AsyncImage(
+                model = imgFile,
+                contentDescription = null,
+                contentScale = ContentScale.Crop,
+                modifier = elMod,
+              )
+            }
+          }
+          is PptxShapeElement -> {
+            val fillColor = when (val f = el.fill) {
+              is PptxFill.Solid -> parsePptxThumbColor(f.hexColor, Color.Transparent).copy(alpha = f.alpha)
+              is PptxFill.Gradient -> f.stops.firstOrNull()?.let { parsePptxThumbColor(it.hexColor, Color.Transparent) } ?: Color.Transparent
+              else -> Color.Transparent
+            }
+            val textSnippet = el.paragraphs.firstOrNull { p -> p.runs.any { it.text.isNotBlank() } }
+              ?.runs?.joinToString("") { it.text }?.trim().orEmpty()
+            val textColor = el.paragraphs.firstOrNull()?.runs?.firstOrNull()?.let {
+              parsePptxThumbColor(it.colorHex, Color(0xFF1F2937))
+            } ?: Color(0xFF1F2937)
+            Box(
+              modifier = elMod
+                .background(fillColor, RoundedCornerShape(2.dp))
+                .padding(horizontal = 2.dp, vertical = 1.dp),
+            ) {
+              if (textSnippet.isNotEmpty()) {
+                Text(
+                  text = textSnippet,
+                  color = textColor,
+                  fontSize = 5.5.sp,
+                  lineHeight = 6.5.sp,
+                  fontWeight = if (el.paragraphs.firstOrNull()?.runs?.firstOrNull()?.isBold == true) FontWeight.Bold else FontWeight.Normal,
+                  maxLines = 2,
+                  overflow = TextOverflow.Ellipsis,
+                )
+              }
+            }
+          }
+          is PptxTableElement -> {
+            Box(
+              modifier = elMod.background(Color(0xFF4472C4).copy(alpha = 0.22f), RoundedCornerShape(1.dp)),
+            )
+          }
+        }
+      }
+
+      // 3. Slide number badge
+      Surface(
+        shape = RoundedCornerShape(topStart = 6.dp),
+        color = if (isSelected) SlideOrange else Color(0xCC0F172A),
+        modifier = Modifier.align(Alignment.BottomEnd),
+      ) {
+        Text(
+          text = "${index + 1}",
+          color = Color.White,
+          fontSize = 10.sp,
+          fontWeight = FontWeight.Bold,
+          modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.5.dp),
+        )
+      }
+    }
+  }
+}
+
+private fun parsePptxThumbColor(hex: String, fallback: Color): Color {
+  return runCatching { Color(AndroidColor.parseColor(hex)) }.getOrDefault(fallback)
+}

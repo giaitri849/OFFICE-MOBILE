@@ -234,8 +234,13 @@ class EduOfficeViewModel(
 
       val hasLocalFile = !doc.localOfflinePath.isNullOrBlank() && File(doc.localOfflinePath).exists()
 
-      // Excel & Powerpoint always open directly inside the built-in PC-grade editor/player when local file exists
-      if (hasLocalFile && (resolvedDoc.type == DocumentType.SHEET || resolvedDoc.type == DocumentType.SLIDE)) {
+      // Word, Excel & Powerpoint always open directly inside the built-in PC-grade viewer/editor when local file exists
+      if (hasLocalFile && (
+          resolvedDoc.type == DocumentType.DOC ||
+            resolvedDoc.type == DocumentType.SHEET ||
+            resolvedDoc.type == DocumentType.SLIDE
+          )
+      ) {
         emitEditorOrViewerEvent(resolvedDoc)
         return@launch
       }
@@ -261,6 +266,20 @@ class EduOfficeViewModel(
                 isTrustedGoogleHost = true,
               )
             repository.fetchSharedGoogleSheetToLocalXlsx(
+              parsed = parsed,
+              accessToken = token,
+              saveToRecent = true,
+            )
+          } else if (downloadResult.isFailure && doc.type == DocumentType.DOC) {
+            val parsed = SharedLinkParser.parseSharedText(doc.uriOrUrl, doc.title)
+              ?: ParsedSharedLink(
+                url = doc.uriOrUrl,
+                title = doc.title,
+                type = DocumentType.DOC,
+                driveFileId = doc.driveFileId,
+                isTrustedGoogleHost = true,
+              )
+            repository.fetchSharedGoogleDocToLocalDocx(
               parsed = parsed,
               accessToken = token,
               saveToRecent = true,
@@ -306,17 +325,25 @@ class EduOfficeViewModel(
       if ((preferOffline || doc.source == DocumentSource.LOCAL || doc.source == DocumentSource.SAMPLE) &&
         !doc.localOfflinePath.isNullOrBlank()
       ) {
-        if (resolvedDoc.type in setOf(DocumentType.DOC, DocumentType.PDF)) {
+        if (resolvedDoc.type == DocumentType.PDF) {
           _navigationEvents.emit(NavigationEvent.ResolveDeviceAppChoice(resolvedDoc))
         } else {
           emitEditorOrViewerEvent(resolvedDoc)
         }
       } else if (doc.source == DocumentSource.SHARED_LINK) {
         // For Google Sheets links without a local file yet, try downloading real .xlsx for PC Excel
-        if (doc.type == DocumentType.SHEET && SharedLinkParser.isGoogleSheetUrl(doc.uriOrUrl)) {
+        if (doc.type == DocumentType.SHEET && (SharedLinkParser.isGoogleSheetUrl(doc.uriOrUrl) || SharedLinkParser.isGoogleDriveFileUrl(doc.uriOrUrl))) {
           val parsed = SharedLinkParser.parseSharedText(doc.uriOrUrl, doc.title)
           if (parsed != null) {
-            openSharedGoogleLink(parsed)
+            openSharedGoogleLink(parsed.copy(type = DocumentType.SHEET))
+            return@launch
+          }
+        }
+        // For Google Docs / Word Drive links without a local file yet, download real .docx for Word PC viewer
+        if (doc.type == DocumentType.DOC && (SharedLinkParser.isGoogleDocUrl(doc.uriOrUrl) || SharedLinkParser.isGoogleDriveFileUrl(doc.uriOrUrl))) {
+          val parsed = SharedLinkParser.parseSharedText(doc.uriOrUrl, doc.title)
+          if (parsed != null) {
+            openSharedGoogleLink(parsed.copy(type = DocumentType.DOC))
             return@launch
           }
         }
@@ -332,7 +359,7 @@ class EduOfficeViewModel(
         } else {
           _navigationEvents.emit(NavigationEvent.OpenExternalUrlPrompt(doc.uriOrUrl))
         }
-      } else if (resolvedDoc.type in setOf(DocumentType.DOC, DocumentType.PDF)) {
+      } else if (resolvedDoc.type == DocumentType.PDF) {
         _navigationEvents.emit(NavigationEvent.ResolveDeviceAppChoice(resolvedDoc))
       } else {
         emitEditorOrViewerEvent(resolvedDoc)
@@ -375,9 +402,9 @@ class EduOfficeViewModel(
         repository.importLocalUri(uri)
       }.onSuccess { doc ->
         _snackbarMessages.emit("Đã mở tệp \"${doc.title}\"")
-        if (doc.type == DocumentType.SHEET || doc.type == DocumentType.SLIDE) {
+        if (doc.type == DocumentType.DOC || doc.type == DocumentType.SHEET || doc.type == DocumentType.SLIDE) {
           emitEditorOrViewerEvent(doc)
-        } else if (doc.type in setOf(DocumentType.DOC, DocumentType.PDF)) {
+        } else if (doc.type == DocumentType.PDF) {
           _navigationEvents.emit(NavigationEvent.ResolveDeviceAppChoice(doc))
         } else {
           emitEditorOrViewerEvent(doc)
@@ -582,12 +609,64 @@ class EduOfficeViewModel(
   fun openSharedGoogleSheetUrl(rawUrl: String) {
     val parsed = SharedLinkParser.parseSharedText(rawUrl, null)
     viewModelScope.launch {
-      if (parsed == null) {
-        _snackbarMessages.emit("Đường dẫn không hợp lệ. Hãy dán link https://docs.google.com/spreadsheets/...")
+      if (parsed == null || parsed.driveFileId.isNullOrBlank()) {
+        _snackbarMessages.emit("Đường dẫn không hợp lệ. Hãy dán link docs.google.com/spreadsheets/d/... hoặc drive.google.com/file/d/...")
         return@launch
       }
-      openSharedGoogleLink(parsed)
+      // Treat pasted Google Drive file links in the Excel dialog as Excel/Sheet targets
+      val sheetParsed = if (SharedLinkParser.isGoogleDriveFileUrl(parsed.url) || SharedLinkParser.isGoogleSheetUrl(parsed.url)) {
+        parsed.copy(type = DocumentType.SHEET)
+      } else {
+        parsed
+      }
+      openSharedGoogleLink(sheetParsed)
     }
+  }
+
+  suspend fun refreshDriveExcelDocument(doc: OfficeDocument): Result<OfficeDocument> {
+    val token = authManager.getCachedAccessToken()
+    val result = repository.refreshDriveExcelDocument(doc, token)
+    result.onSuccess { updated ->
+      _snackbarMessages.emit("Đã cập nhật bản mới nhất của \"${updated.title}\" từ Google Drive")
+    }.onFailure { err ->
+      val msg = err.localizedMessage ?: "Không thể làm mới từ Google Drive."
+      if (msg.contains("hết hạn", ignoreCase = true) || msg.contains("401")) {
+        authManager.clearCachedAccessToken()
+      }
+      _snackbarMessages.emit(msg)
+    }
+    return result
+  }
+
+  fun openSharedGoogleDocUrl(rawUrl: String) {
+    val parsed = SharedLinkParser.parseSharedText(rawUrl, null)
+    viewModelScope.launch {
+      if (parsed == null || parsed.driveFileId.isNullOrBlank()) {
+        _snackbarMessages.emit("Đường dẫn không hợp lệ. Hãy dán link docs.google.com/document/d/... hoặc drive.google.com/file/d/...")
+        return@launch
+      }
+      val wordParsed = if (SharedLinkParser.isGoogleDriveFileUrl(parsed.url) || SharedLinkParser.isGoogleDocUrl(parsed.url)) {
+        parsed.copy(type = DocumentType.DOC)
+      } else {
+        parsed
+      }
+      openSharedGoogleLink(wordParsed)
+    }
+  }
+
+  suspend fun refreshDriveWordDocument(doc: OfficeDocument): Result<OfficeDocument> {
+    val token = authManager.getCachedAccessToken()
+    val result = repository.refreshDriveWordDocument(doc, token)
+    result.onSuccess { updated ->
+      _snackbarMessages.emit("Đã cập nhật bản mới nhất của \"${updated.title}\" từ Google Drive")
+    }.onFailure { err ->
+      val msg = err.localizedMessage ?: "Không thể làm mới từ Google Drive."
+      if (msg.contains("hết hạn", ignoreCase = true) || msg.contains("401")) {
+        authManager.clearCachedAccessToken()
+      }
+      _snackbarMessages.emit(msg)
+    }
+    return result
   }
 
   fun handleIncomingIntent(intent: Intent?) {
@@ -639,8 +718,12 @@ class EduOfficeViewModel(
 
   private suspend fun openSharedGoogleLink(parsed: ParsedSharedLink) {
     val autoSave = uiState.value.preferences.autoSaveSharedLinks
-    if (parsed.type == DocumentType.SHEET && SharedLinkParser.isGoogleSheetUrl(parsed.url)) {
-      _snackbarMessages.emit("Đang tải Google Sheet về trình Excel PC...")
+    val isExcelOrSheetLink = parsed.type == DocumentType.SHEET && (
+      SharedLinkParser.isGoogleSheetUrl(parsed.url) ||
+        SharedLinkParser.isGoogleDriveFileUrl(parsed.url)
+      )
+    if (isExcelOrSheetLink) {
+      _snackbarMessages.emit("Đang tải bảng tính từ Google Drive về trình Excel PC...")
       val token = authManager.getCachedAccessToken()
       val downloaded = repository.fetchSharedGoogleSheetToLocalXlsx(
         parsed = parsed,
@@ -648,13 +731,47 @@ class EduOfficeViewModel(
         saveToRecent = autoSave,
       )
       downloaded.onSuccess { localSheetDoc ->
-        _snackbarMessages.emit("Đã mở Google Sheet \"${localSheetDoc.title}\" trong Excel PC")
+        _snackbarMessages.emit("Đã mở \"${localSheetDoc.title}\" trong Excel PC")
         _navigationEvents.emit(NavigationEvent.OpenExcelEditor(localSheetDoc.id))
         return
-      }.onFailure {
-        // Fallback cleanly to Desktop-mode Google Sheets WebView if private/restricted
+      }.onFailure { err ->
+        val friendlyMsg = err.localizedMessage?.takeIf { it.isNotBlank() }
+          ?: "Tệp yêu cầu đăng nhập Google hoặc bật chia sẻ công khai — đang mở qua trình xem web."
+        _snackbarMessages.emit(friendlyMsg)
         val fallbackDoc = repository.recordSharedLinkOpened(parsed, saveToRecent = autoSave)
-        _snackbarMessages.emit("Trang tính yêu cầu quyền truy cập — đang mở ở chế độ PC")
+        _navigationEvents.emit(
+          NavigationEvent.OpenWebViewer(
+            url = fallbackDoc.uriOrUrl,
+            title = fallbackDoc.title,
+            docType = fallbackDoc.type,
+            driveFileId = fallbackDoc.driveFileId,
+          )
+        )
+        return
+      }
+    }
+
+    val isWordOrDocLink = parsed.type == DocumentType.DOC && (
+      SharedLinkParser.isGoogleDocUrl(parsed.url) ||
+        SharedLinkParser.isGoogleDriveFileUrl(parsed.url)
+      )
+    if (isWordOrDocLink) {
+      _snackbarMessages.emit("Đang tải văn bản Word từ Google Drive về trình Word PC...")
+      val token = authManager.getCachedAccessToken()
+      val downloaded = repository.fetchSharedGoogleDocToLocalDocx(
+        parsed = parsed,
+        accessToken = token,
+        saveToRecent = autoSave,
+      )
+      downloaded.onSuccess { localWordDoc ->
+        _snackbarMessages.emit("Đã mở \"${localWordDoc.title}\" trong Word PC")
+        _navigationEvents.emit(NavigationEvent.OpenWordEditor(localWordDoc.id))
+        return
+      }.onFailure { err ->
+        val friendlyMsg = err.localizedMessage?.takeIf { it.isNotBlank() }
+          ?: "Tệp yêu cầu đăng nhập Google hoặc bật chia sẻ công khai — đang mở qua trình xem web."
+        _snackbarMessages.emit(friendlyMsg)
+        val fallbackDoc = repository.recordSharedLinkOpened(parsed, saveToRecent = autoSave)
         _navigationEvents.emit(
           NavigationEvent.OpenWebViewer(
             url = fallbackDoc.uriOrUrl,

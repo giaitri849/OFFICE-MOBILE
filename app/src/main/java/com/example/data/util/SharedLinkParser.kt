@@ -70,6 +70,29 @@ object SharedLinkParser {
       host == "sheets.google.com"
   }
 
+  fun isGoogleDocUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val lower = url.lowercase()
+    val host = runCatching { URI(url).host?.lowercase() }.getOrNull().orEmpty()
+    return host == "docs.google.com" && lower.contains("/document")
+  }
+
+  fun buildGoogleDocExportDocxUrl(fileId: String?): String? {
+    if (fileId.isNullOrBlank()) return null
+    return "https://docs.google.com/document/d/$fileId/export?format=docx"
+  }
+
+  fun isGoogleDriveFileUrl(url: String?): Boolean {
+    if (url.isNullOrBlank()) return false
+    val host = runCatching { URI(url).host?.lowercase() }.getOrNull().orEmpty()
+    return host == "drive.google.com" && extractDriveFileId(url) != null
+  }
+
+  fun buildDrivePublicDownloadUrl(fileId: String?): String? {
+    if (fileId.isNullOrBlank()) return null
+    return "https://drive.google.com/uc?export=download&id=$fileId"
+  }
+
   fun isPublishedSheetUrl(url: String): Boolean =
     url.contains("/spreadsheets/d/e/", ignoreCase = true)
 

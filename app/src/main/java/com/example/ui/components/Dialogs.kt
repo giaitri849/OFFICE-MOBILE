@@ -453,6 +453,7 @@ fun CategoryQuickActionSheet(
   onPickFromDevice: () -> Unit,
   onBrowseCategory: () -> Unit,
   onOpenGoogleSheetLink: (() -> Unit)? = null,
+  onOpenGoogleDocLink: (() -> Unit)? = null,
 ) {
   ModalBottomSheet(onDismissRequest = onDismiss) {
     Column(
@@ -507,6 +508,18 @@ fun CategoryQuickActionSheet(
           onClick = {
             onDismiss()
             onCreateNew()
+          },
+        )
+      }
+
+      if (type == DocumentType.DOC && onOpenGoogleDocLink != null) {
+        SheetActionRow(
+          icon = Icons.Rounded.Link,
+          title = "Mở liên kết Google Docs / Drive",
+          subtitle = "Dán link Google Docs hoặc tệp Word trên Drive để tải và đọc chuẩn PC",
+          onClick = {
+            onDismiss()
+            onOpenGoogleDocLink()
           },
         )
       }
@@ -763,21 +776,21 @@ fun OpenGoogleSheetLinkDialog(
           tint = MaterialTheme.colorScheme.primary,
         )
         Spacer(modifier = Modifier.width(8.dp))
-        Text("Mở liên kết Google Sheet", style = MaterialTheme.typography.titleLarge)
+        Text("Mở Excel / Google Sheets từ Drive", style = MaterialTheme.typography.titleLarge)
       }
     },
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
         Text(
-          text = "Dán liên kết Google Sheet được chia sẻ (docs.google.com/spreadsheets/...). Hệ thống sẽ tự tải bảng tính và mở trực tiếp như Excel bản PC.",
+          text = "Dán liên kết Google Sheets (docs.google.com/spreadsheets/d/...) hoặc tệp Excel trên Google Drive (drive.google.com/file/d/...). Hệ thống sẽ tự tách mã tệp, tải an toàn về bộ nhớ đệm và mở chuẩn giao diện Excel PC.",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
         OutlinedTextField(
           value = urlText,
           onValueChange = { urlText = it },
-          label = { Text("Đường dẫn Google Sheet") },
-          placeholder = { Text("https://docs.google.com/spreadsheets/d/...") },
+          label = { Text("Đường dẫn Google Sheets / Drive") },
+          placeholder = { Text("https://docs.google.com/spreadsheets/d/... hoặc drive.google.com/file/d/...") },
           maxLines = 3,
           modifier = Modifier
             .fillMaxWidth()
@@ -792,6 +805,62 @@ fun OpenGoogleSheetLinkDialog(
         modifier = Modifier.testTag("google_sheet_link_confirm"),
       ) {
         Text("Mở như Excel PC")
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) {
+        Text("Hủy")
+      }
+    },
+  )
+}
+
+@Composable
+fun OpenGoogleDocLinkDialog(
+  onDismiss: () -> Unit,
+  onConfirmUrl: (String) -> Unit,
+) {
+  var urlText by remember { mutableStateOf("") }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(
+          imageVector = Icons.Rounded.Link,
+          contentDescription = null,
+          tint = MaterialTheme.colorScheme.primary,
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text("Mở Word / Google Docs từ Drive", style = MaterialTheme.typography.titleLarge)
+      }
+    },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Text(
+          text = "Dán liên kết Google Docs (docs.google.com/document/d/...) hoặc tệp Word trên Google Drive (drive.google.com/file/d/...). Hệ thống sẽ tự tách mã tệp, tải về bộ nhớ đệm và hiển thị chuẩn Trang in PC hoặc Khớp màn hình.",
+          style = MaterialTheme.typography.bodySmall,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+        OutlinedTextField(
+          value = urlText,
+          onValueChange = { urlText = it },
+          label = { Text("Đường dẫn Google Docs / Drive") },
+          placeholder = { Text("https://docs.google.com/document/d/... hoặc drive.google.com/file/d/...") },
+          maxLines = 3,
+          modifier = Modifier
+            .fillMaxWidth()
+            .testTag("google_doc_link_input"),
+        )
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = { onConfirmUrl(urlText.trim()) },
+        enabled = urlText.trim().isNotEmpty(),
+        modifier = Modifier.testTag("google_doc_link_confirm"),
+      ) {
+        Text("Mở như Word PC")
       }
     },
     dismissButton = {

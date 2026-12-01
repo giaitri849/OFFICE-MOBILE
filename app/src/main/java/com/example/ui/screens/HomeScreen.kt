@@ -90,6 +90,7 @@ fun HomeScreen(
   onOpenAccountDialog: () -> Unit,
   onOpenCreateSheet: (DocumentType) -> Unit,
   onOpenGoogleSheetLink: () -> Unit = {},
+  onOpenGoogleDocLink: () -> Unit = {},
   onNavigateSettings: () -> Unit,
   onCheckUpdates: () -> Unit,
   onNavigateHelp: () -> Unit,
@@ -545,6 +546,7 @@ fun HomeScreen(
       },
       onBrowseCategory = { onOpenBrowse(0, selectedType) },
       onOpenGoogleSheetLink = if (selectedType == DocumentType.SHEET) onOpenGoogleSheetLink else null,
+      onOpenGoogleDocLink = if (selectedType == DocumentType.DOC) onOpenGoogleDocLink else null,
     )
   }
 }

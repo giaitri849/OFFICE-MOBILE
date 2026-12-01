@@ -59,12 +59,14 @@
         android:fullBackupContent="@xml/backup_rules"
         android:icon="@mipmap/ic_launcher"
         android:label="@string/app_name"
+        android:largeHeap="true"
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.EduOffice">
 
         <activity
             android:name=".MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|smallestScreenSize|keyboardHidden"
             android:exported="true"
             android:launchMode="singleTop"
             android:theme="@style/Theme.EduOffice">
@@ -85,6 +87,14 @@
                 <category android:name="android.intent.category.BROWSABLE" />
                 <data android:scheme="https" android:host="docs.google.com" android:pathPrefix="/spreadsheets" />
                 <data android:scheme="http" android:host="docs.google.com" android:pathPrefix="/spreadsheets" />
+            </intent-filter>
+
+            <intent-filter>
+                <action android:name="android.intent.action.VIEW" />
+                <category android:name="android.intent.category.DEFAULT" />
+                <category android:name="android.intent.category.BROWSABLE" />
+                <data android:scheme="https" android:host="docs.google.com" android:pathPrefix="/document" />
+                <data android:scheme="http" android:host="docs.google.com" android:pathPrefix="/document" />
             </intent-filter>
 
             <intent-filter>

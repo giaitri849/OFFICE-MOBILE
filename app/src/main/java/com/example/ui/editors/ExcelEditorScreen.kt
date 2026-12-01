@@ -58,6 +58,7 @@ import androidx.compose.material.icons.rounded.SortByAlpha
 import androidx.compose.material.icons.rounded.ViewColumn
 import androidx.compose.material.icons.rounded.ViewHeadline
 import androidx.compose.material.icons.rounded.WrapText
+import androidx.compose.material.icons.rounded.WarningAmber
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -65,7 +66,9 @@ import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
@@ -82,6 +85,8 @@ import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -92,6 +97,7 @@ import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
@@ -105,10 +111,14 @@ import com.example.data.util.OfficeXmlCodec
 import com.example.data.util.SharedLinkParser
 import com.example.data.util.SpreadsheetModel
 import com.example.data.util.WorksheetData
+import com.example.data.util.XlsxParseResult
+import com.example.data.util.XlsxPcParser
+import com.example.data.util.XlsxWorkbookDocument
 import com.example.ui.theme.DocBlue
 import com.example.ui.theme.PdfRed
 import com.example.ui.theme.SheetGreen
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
 
@@ -126,9 +136,20 @@ fun ExcelEditorScreen(
   onOpenGoogleSheetLink: () -> Unit = {},
   onOpenSourceWebUrl: (url: String, title: String, driveFileId: String?) -> Unit = { _, _, _ -> },
   onSyncToGoogleSheet: ((OfficeDocument, SpreadsheetModel) -> Unit)? = null,
+  onRefreshFromDrive: (suspend (OfficeDocument) -> Result<OfficeDocument>)? = null,
+  onRequestGoogleSignIn: () -> Unit = {},
 ) {
+  val scope = rememberCoroutineScope()
   var document by remember(docId) { mutableStateOf<OfficeDocument?>(null) }
   var isLoading by remember(docId) { mutableStateOf(true) }
+  var isRefreshingFromDrive by remember(docId) { mutableStateOf(false) }
+  var reloadTrigger by remember(docId) { mutableIntStateOf(0) }
+
+  // PC-Layout .xlsx viewer states
+  var pcWorkbook by remember(docId) { mutableStateOf<XlsxWorkbookDocument?>(null) }
+  var isPcEditMode by rememberSaveable(docId) { mutableStateOf(false) }
+  var showLegacyXlsDialog by remember(docId) { mutableStateOf(false) }
+  var invalidOrHtmlError by remember(docId) { mutableStateOf<Pair<String, Boolean>?>(null) }
 
   // Multi-sheet workbook state (starts empty until loaded; never injects fake rows)
   var sheets by remember(docId) {
@@ -184,23 +205,62 @@ fun ExcelEditorScreen(
   var strokeWidthPx by remember { mutableFloatStateOf(10f) }
   val inkStrokes = remember { mutableStateListOf<InkStroke>() }
 
-  LaunchedEffect(docId) {
+  LaunchedEffect(docId, reloadTrigger) {
     isLoading = true
+    invalidOrHtmlError = null
     val doc = loadDocument(docId)
     document = doc
-    val loadedModel = withContext(Dispatchers.IO) {
+
+    val (pcParseResult, loadedModel) = withContext(Dispatchers.IO) {
       val file = doc?.localOfflinePath?.let { File(it) }
       if (file != null && file.exists()) {
         val nameLower = (doc.title + " " + file.name).lowercase()
         when {
-          nameLower.endsWith(".csv") || nameLower.endsWith(".tsv") -> OfficeXmlCodec.readCsv(file)
-          nameLower.endsWith(".xls") -> LegacyOfficeReader.readLegacyXlsFile(file)
-          else -> OfficeXmlCodec.readXlsx(file)
+          nameLower.endsWith(".csv") || nameLower.endsWith(".tsv") -> {
+            null to OfficeXmlCodec.readCsv(file)
+          }
+          else -> {
+            val parsed = XlsxPcParser.parseXlsxFile(file, doc.title)
+            val editModel = when (parsed) {
+              is XlsxParseResult.LegacyXls -> LegacyOfficeReader.readLegacyXlsFile(file)
+              is XlsxParseResult.Success -> OfficeXmlCodec.readXlsx(file)
+              else -> SpreadsheetModel(sheetName = "Sheet1", rows = listOf(listOf("")))
+            }
+            parsed to editModel
+          }
         }
       } else {
-        SpreadsheetModel(sheetName = "Sheet1", rows = listOf(listOf("")))
+        null to SpreadsheetModel(sheetName = "Sheet1", rows = listOf(listOf("")))
       }
     }
+
+    when (pcParseResult) {
+      is XlsxParseResult.Success -> {
+        pcWorkbook = pcParseResult.workbook
+        invalidOrHtmlError = null
+        if (reloadTrigger == 0) {
+          isPcEditMode = false
+        }
+      }
+      is XlsxParseResult.LegacyXls -> {
+        pcWorkbook = null
+        showLegacyXlsDialog = true
+        isPcEditMode = true
+      }
+      is XlsxParseResult.InvalidOrHtml -> {
+        pcWorkbook = null
+        invalidOrHtmlError = pcParseResult.message to pcParseResult.looksLikeHtml
+      }
+      is XlsxParseResult.Error -> {
+        pcWorkbook = null
+        invalidOrHtmlError = pcParseResult.message to false
+      }
+      null -> {
+        pcWorkbook = null
+        isPcEditMode = true
+      }
+    }
+
     // Preserve exact original sheet dimensions without adding or omitting rows/columns
     val allSheets = loadedModel.allWorksheets().map { ws ->
       val actualRows = ws.rows.ifEmpty { listOf(listOf("")) }
@@ -368,6 +428,179 @@ fun ExcelEditorScreen(
 
   val excelTabs = remember {
     listOf("File", "Home", "Insert", "Page Layout", "Formulas", "Data", "Review", "View", "Draw")
+  }
+
+  // Loading indicator while decoding .xlsx on Dispatchers.IO
+  if (isLoading) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(MaterialTheme.colorScheme.background),
+      contentAlignment = Alignment.Center,
+    ) {
+      Column(
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+        modifier = Modifier.padding(horizontal = 32.dp),
+      ) {
+        CircularProgressIndicator(color = Color(EXCEL_HEADER_GREEN))
+        Text(
+          text = "Đang giải mã bảng tính Excel chuẩn PC...",
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+          textAlign = TextAlign.Center,
+        )
+        LinearProgressIndicator(
+          color = Color(EXCEL_HEADER_GREEN),
+          modifier = Modifier.fillMaxWidth(0.65f),
+        )
+      }
+    }
+    return
+  }
+
+  // Friendly Vietnamese error screen when ZIP magic check failed or Google Drive returned HTML
+  invalidOrHtmlError?.let { (errMsg, looksLikeHtml) ->
+    Scaffold(
+      topBar = {
+        TopAppBar(
+          title = { Text(document?.title ?: "Excel", maxLines = 1, overflow = TextOverflow.Ellipsis) },
+          navigationIcon = {
+            IconButton(onClick = onBack, modifier = Modifier.minimumInteractiveComponentSize()) {
+              Icon(Icons.AutoMirrored.Rounded.ArrowBack, contentDescription = "Quay lại")
+            }
+          },
+        )
+      },
+    ) { pad ->
+      Box(
+        modifier = Modifier
+          .fillMaxSize()
+          .padding(pad)
+          .padding(24.dp),
+        contentAlignment = Alignment.Center,
+      ) {
+        Column(
+          horizontalAlignment = Alignment.CenterHorizontally,
+          verticalArrangement = Arrangement.spacedBy(12.dp),
+        ) {
+          Icon(
+            imageVector = Icons.Rounded.WarningAmber,
+            contentDescription = null,
+            tint = MaterialTheme.colorScheme.error,
+            modifier = Modifier.size(48.dp),
+          )
+          Text(
+            text = if (looksLikeHtml) "Không thể tải tệp Excel từ Google Drive" else "Không thể đọc tệp Excel",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            textAlign = TextAlign.Center,
+          )
+          Text(
+            text = errMsg,
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            textAlign = TextAlign.Center,
+          )
+          Spacer(modifier = Modifier.height(6.dp))
+          Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+            if (looksLikeHtml) {
+              Button(onClick = onRequestGoogleSignIn) {
+                Text("Đăng nhập Google")
+              }
+            }
+            val curDoc = document
+            if (curDoc != null && onRefreshFromDrive != null && (!curDoc.driveFileId.isNullOrBlank() || SharedLinkParser.isTrustedWebViewUrl(curDoc.uriOrUrl))) {
+              OutlinedButton(
+                onClick = {
+                  scope.launch {
+                    isRefreshingFromDrive = true
+                    val res = onRefreshFromDrive(curDoc)
+                    isRefreshingFromDrive = false
+                    if (res.isSuccess) {
+                      reloadTrigger += 1
+                    }
+                  }
+                },
+              ) {
+                Text("Thử tải lại")
+              }
+            }
+          }
+          val curDoc = document
+          if (curDoc != null && SharedLinkParser.isTrustedWebViewUrl(curDoc.uriOrUrl)) {
+            TextButton(
+              onClick = { onOpenSourceWebUrl(curDoc.uriOrUrl, curDoc.title, curDoc.driveFileId) },
+            ) {
+              Text("Mở bằng trình xem Web")
+            }
+          }
+        }
+      }
+    }
+    return
+  }
+
+  // Polite Vietnamese notice for legacy binary .xls (Excel 97–2003) files
+  if (showLegacyXlsDialog) {
+    AlertDialog(
+      onDismissRequest = { showLegacyXlsDialog = false },
+      title = { Text("Định dạng Excel cũ (.xls)") },
+      text = {
+        Text(
+          "Tệp \"${document?.title.orEmpty()}\" thuộc định dạng nhị phân cũ (Excel 97–2003). " +
+            "Để hiển thị đầy đủ bố cục, màu nền, viền ô, đóng băng hàng/cột và công thức như bản PC, bạn hãy mở tệp trên máy tính hoặc Google Sheets rồi lưu lại thành định dạng .xlsx.\n\n" +
+            "Bạn vẫn có thể xem nhanh dữ liệu văn bản đã trích xuất ngay trong Edu Office."
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = { showLegacyXlsDialog = false },
+          modifier = Modifier.testTag("legacy_xls_continue_btn"),
+        ) {
+          Text("Xem nội dung trích xuất")
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = {
+            showLegacyXlsDialog = false
+            onBack()
+          },
+          modifier = Modifier.testTag("legacy_xls_back_btn"),
+        ) {
+          Text("Quay lại")
+        }
+      },
+    )
+  }
+
+  // Default PC-Layout .xlsx Viewer (local & Google Drive / Sheets)
+  val activePcWorkbook = pcWorkbook
+  if (!isPcEditMode && activePcWorkbook != null && activePcWorkbook.sheets.isNotEmpty()) {
+    val curDoc = document
+    XlsxPcViewerScreen(
+      document = curDoc,
+      workbook = activePcWorkbook,
+      isRefreshingFromDrive = isRefreshingFromDrive,
+      onRefreshFromDrive = if (curDoc != null && onRefreshFromDrive != null) {
+        {
+          scope.launch {
+            isRefreshingFromDrive = true
+            val res = onRefreshFromDrive(curDoc)
+            isRefreshingFromDrive = false
+            if (res.isSuccess) {
+              reloadTrigger += 1
+            }
+          }
+        }
+      } else null,
+      onOpenDriveOrSheetLink = onOpenGoogleSheetLink,
+      onSwitchToEditor = { isPcEditMode = true },
+      onBack = onBack,
+      onShare = onShare,
+    )
+    return
   }
 
   Scaffold(

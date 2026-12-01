@@ -1,0 +1,717 @@
+package com.example.data.util
+
+import java.util.Locale
+import kotlin.math.roundToInt
+
+/**
+ * 100% offline HTML5 + CSS3 + SVG slide renderer for Edu Office PowerPoint.
+ * - Uses ZERO CDN, ZERO external fonts/scripts/stylesheets.
+ * - Renders slides inside an exact 96-DPI PC coordinate frame and scales cleanly via CSS transform
+ *   so text, tables, shapes, and images keep exact PowerPoint PC layout on every Android screen.
+ * - Supports smooth two-finger pinch-to-zoom, pan when zoomed, horizontal swipe navigation,
+ *   and CSS slide transitions in Slideshow Mode.
+ */
+object PptxHtmlRenderer {
+  const val LOCAL_BASE_URL = "https://pptx.local/"
+  const val LOCAL_MEDIA_PREFIX = "https://pptx.local/media/"
+
+  fun renderSlideDocument(
+    deck: PptxDeckDocument,
+    slide: PptxSlidePage,
+    isSlideshow: Boolean,
+    stageBackgroundHex: String = if (isSlideshow) "#000000" else "#E2E8F0",
+    transitionDirection: Int = 1, // 1 = forward, -1 = backward, 0 = none
+  ): String {
+    val canvasW = deck.canvasWidthPx
+    val canvasH = deck.canvasHeightPx
+    val bgCss = buildBackgroundCss(slide.background)
+    val elementsHtml = buildString {
+      for (el in slide.elements) {
+        runCatching {
+          when (el) {
+            is PptxShapeElement -> append(renderShapeHtml(el))
+            is PptxImageElement -> append(renderImageHtml(el))
+            is PptxTableElement -> append(renderTableHtml(el, deck.theme))
+          }
+        }
+      }
+    }
+
+    val animClass = if (isSlideshow && transitionDirection != 0) {
+      when (slide.transitionType) {
+        "push" -> if (transitionDirection > 0) "anim-push-next" else "anim-push-prev"
+        "wipe" -> "anim-wipe"
+        "zoom" -> "anim-zoom"
+        "none" -> ""
+        else -> "anim-fade"
+      }
+    } else ""
+    val animDur = slide.transitionDurationMs.coerceIn(180, 900)
+    val safeStageBg = safeColor(stageBackgroundHex, "#000000")
+
+    return """<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="utf-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"/>
+<style>
+  * { box-sizing: border-box; -webkit-tap-highlight-color: transparent; }
+  html, body {
+    margin: 0; padding: 0; width: 100%; height: 100%; overflow: hidden;
+    background: $safeStageBg;
+    touch-action: none;
+    user-select: none;
+    -webkit-user-select: none;
+    font-family: -apple-system, 'Roboto', 'Segoe UI', 'Noto Sans', Arial, sans-serif;
+  }
+  #viewport {
+    position: relative;
+    width: 100%;
+    height: 100%;
+    overflow: hidden;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+  }
+  #transform-layer {
+    transform-origin: center center;
+  }
+  #slide-canvas {
+    position: relative;
+    width: ${canvasW}px;
+    height: ${canvasH}px;
+    overflow: hidden;
+    $bgCss
+    ${if (isSlideshow) "box-shadow: 0 0 0 1px rgba(255,255,255,0.06);" else "box-shadow: 0 10px 30px rgba(15,23,42,0.22); border-radius: 3px;"}
+  }
+  .el-box {
+    position: absolute;
+    transform-origin: center center;
+  }
+  .shape-svg {
+    position: absolute;
+    inset: 0;
+    width: 100%;
+    height: 100%;
+    overflow: visible;
+    pointer-events: none;
+  }
+  .shape-text {
+    position: absolute;
+    inset: 0;
+    display: flex;
+    flex-direction: column;
+    overflow: hidden;
+    word-break: break-word;
+    overflow-wrap: break-word;
+  }
+  .para {
+    margin: 0;
+    padding: 0;
+    line-height: 1.24;
+  }
+  .pptx-table {
+    width: 100%;
+    height: 100%;
+    border-collapse: collapse;
+    table-layout: fixed;
+  }
+  .pptx-table td {
+    overflow: hidden;
+    word-break: break-word;
+    overflow-wrap: break-word;
+  }
+  .anim-fade { animation: pptFade ${animDur}ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+  .anim-push-next { animation: pptPushNext ${animDur}ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+  .anim-push-prev { animation: pptPushPrev ${animDur}ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+  .anim-wipe { animation: pptWipe ${animDur}ms ease-out both; }
+  .anim-zoom { animation: pptZoom ${animDur}ms cubic-bezier(0.22, 1, 0.36, 1) both; }
+  @keyframes pptFade { from { opacity: 0.08; } to { opacity: 1; } }
+  @keyframes pptPushNext { from { transform: translateX(18%); opacity: 0.4; } to { transform: translateX(0); opacity: 1; } }
+  @keyframes pptPushPrev { from { transform: translateX(-18%); opacity: 0.4; } to { transform: translateX(0); opacity: 1; } }
+  @keyframes pptWipe { from { clip-path: inset(0 100% 0 0); } to { clip-path: inset(0 0 0 0); } }
+  @keyframes pptZoom { from { transform: scale(0.92); opacity: 0.25; } to { transform: scale(1); opacity: 1; } }
+</style>
+</head>
+<body>
+<div id="viewport">
+  <div id="transform-layer">
+    <div id="slide-canvas" class="$animClass">
+      $elementsHtml
+    </div>
+  </div>
+</div>
+<script>
+(function() {
+  var CANVAS_W = $canvasW;
+  var CANVAS_H = $canvasH;
+  var IS_SLIDESHOW = ${if (isSlideshow) "true" else "false"};
+  var viewport = document.getElementById('viewport');
+  var layer = document.getElementById('transform-layer');
+
+  var fitScale = 1.0;
+  var userZoom = 1.0;
+  var panX = 0;
+  var panY = 0;
+
+  function clampPan() {
+    if (userZoom <= 1.01) {
+      panX = 0;
+      panY = 0;
+      return;
+    }
+    var vw = viewport.clientWidth || window.innerWidth;
+    var vh = viewport.clientHeight || window.innerHeight;
+    var scaledW = CANVAS_W * fitScale * userZoom;
+    var scaledH = CANVAS_H * fitScale * userZoom;
+    var maxX = Math.max(0, (scaledW - vw) / 2 + 24);
+    var maxY = Math.max(0, (scaledH - vh) / 2 + 24);
+    if (panX > maxX) panX = maxX;
+    if (panX < -maxX) panX = -maxX;
+    if (panY > maxY) panY = maxY;
+    if (panY < -maxY) panY = -maxY;
+  }
+
+  function applyTransform() {
+    clampPan();
+    var totalScale = fitScale * userZoom;
+    layer.style.transform = 'translate(' + panX.toFixed(1) + 'px,' + panY.toFixed(1) + 'px) scale(' + totalScale.toFixed(5) + ')';
+  }
+
+  function recomputeFit() {
+    var vw = viewport.clientWidth || window.innerWidth || 360;
+    var vh = viewport.clientHeight || window.innerHeight || 240;
+    var pad = IS_SLIDESHOW ? 0 : 12;
+    var availW = Math.max(60, vw - pad);
+    var availH = Math.max(60, vh - pad);
+    fitScale = Math.min(availW / CANVAS_W, availH / CANVAS_H);
+    applyTransform();
+  }
+
+  window.resetSlideZoom = function() {
+    userZoom = 1.0;
+    panX = 0;
+    panY = 0;
+    applyTransform();
+    if (window.AndroidBridge && window.AndroidBridge.onZoomChanged) {
+      window.AndroidBridge.onZoomChanged(1.0);
+    }
+  };
+
+  if (typeof ResizeObserver !== 'undefined') {
+    new ResizeObserver(recomputeFit).observe(viewport);
+  }
+  window.addEventListener('resize', recomputeFit);
+  window.addEventListener('orientationchange', function() { setTimeout(recomputeFit, 60); });
+  recomputeFit();
+
+  // Touch handling: pinch-to-zoom, pan when zoomed, swipe left/right at 1x, and slideshow tap zones
+  var pointers = {};
+  var startX = 0, startY = 0, lastX = 0, lastY = 0;
+  var moved = false;
+  var pinchStartDist = 0;
+  var pinchStartZoom = 1.0;
+  var lastTapTime = 0;
+
+  function dist(p1, p2) {
+    var dx = p1.x - p2.x;
+    var dy = p1.y - p2.y;
+    return Math.sqrt(dx * dx + dy * dy);
+  }
+
+  viewport.addEventListener('touchstart', function(e) {
+    if (e.touches.length === 1) {
+      var t = e.touches[0];
+      startX = lastX = t.clientX;
+      startY = lastY = t.clientY;
+      moved = false;
+    } else if (e.touches.length === 2) {
+      moved = true;
+      pinchStartDist = dist(
+        {x: e.touches[0].clientX, y: e.touches[0].clientY},
+        {x: e.touches[1].clientX, y: e.touches[1].clientY}
+      );
+      pinchStartZoom = userZoom;
+    }
+  }, { passive: false });
+
+  viewport.addEventListener('touchmove', function(e) {
+    if (e.touches.length === 2 && pinchStartDist > 10) {
+      e.preventDefault();
+      var curDist = dist(
+        {x: e.touches[0].clientX, y: e.touches[0].clientY},
+        {x: e.touches[1].clientX, y: e.touches[1].clientY}
+      );
+      userZoom = Math.min(4.0, Math.max(1.0, pinchStartZoom * (curDist / pinchStartDist)));
+      applyTransform();
+      if (window.AndroidBridge && window.AndroidBridge.onZoomChanged) {
+        window.AndroidBridge.onZoomChanged(userZoom);
+      }
+      moved = true;
+    } else if (e.touches.length === 1) {
+      var t = e.touches[0];
+      var dx = t.clientX - lastX;
+      var dy = t.clientY - lastY;
+      if (Math.abs(t.clientX - startX) > 10 || Math.abs(t.clientY - startY) > 10) {
+        moved = true;
+      }
+      if (userZoom > 1.03) {
+        e.preventDefault();
+        panX += dx;
+        panY += dy;
+        applyTransform();
+      }
+      lastX = t.clientX;
+      lastY = t.clientY;
+    }
+  }, { passive: false });
+
+  viewport.addEventListener('touchend', function(e) {
+    if (e.touches.length > 0) return;
+    var totalDx = lastX - startX;
+    var totalDy = lastY - startY;
+
+    if (userZoom <= 1.05 && Math.abs(totalDx) > 52 && Math.abs(totalDx) > Math.abs(totalDy) * 1.3) {
+      if (window.AndroidBridge) {
+        if (totalDx < 0) window.AndroidBridge.onSwipeNext();
+        else window.AndroidBridge.onSwipePrev();
+      }
+      return;
+    }
+
+    if (!moved) {
+      var now = Date.now();
+      if (!IS_SLIDESHOW && (now - lastTapTime) < 280) {
+        lastTapTime = 0;
+        userZoom = userZoom > 1.15 ? 1.0 : 2.0;
+        if (userZoom === 1.0) { panX = 0; panY = 0; }
+        applyTransform();
+        if (window.AndroidBridge && window.AndroidBridge.onZoomChanged) {
+          window.AndroidBridge.onZoomChanged(userZoom);
+        }
+        return;
+      }
+      lastTapTime = now;
+
+      if (IS_SLIDESHOW && window.AndroidBridge) {
+        var vw = viewport.clientWidth || window.innerWidth || 1;
+        var ratio = startX / vw;
+        if (ratio < 0.28) window.AndroidBridge.onTapLeft();
+        else if (ratio > 0.72) window.AndroidBridge.onTapRight();
+        else window.AndroidBridge.onTapCenter();
+      }
+    }
+  }, { passive: true });
+})();
+</script>
+</body>
+</html>"""
+  }
+
+  private fun buildBackgroundCss(bg: PptxBackground): String = when (bg) {
+    is PptxBackground.Solid -> "background-color: ${safeColor(bg.hexColor, "#FFFFFF")};"
+    is PptxBackground.Gradient -> {
+      val stopsCss = bg.stops.joinToString(", ") { stop ->
+        "${rgbaCss(stop.hexColor, stop.alpha)} ${fmt(stop.positionPercent)}%"
+      }
+      "background: linear-gradient(${fmt(bg.angleDeg)}deg, $stopsCss);"
+    }
+    is PptxBackground.Image -> {
+      val url = "$LOCAL_MEDIA_PREFIX${escapeAttr(bg.mediaFileName)}"
+      "background-color: ${safeColor(bg.fallbackHex, "#FFFFFF")}; background-image: url('$url'); background-size: cover; background-position: center;"
+    }
+  }
+
+  private fun renderShapeHtml(el: PptxShapeElement): String {
+    val left = EmuMetrics.emuToPx(el.xEmu)
+    val top = EmuMetrics.emuToPx(el.yEmu)
+    val w = EmuMetrics.emuToPx(el.cxEmu).coerceAtLeast(2.0)
+    val h = EmuMetrics.emuToPx(el.cyEmu).coerceAtLeast(2.0)
+
+    val boxTransform = buildTransformCss(el.rotationDeg, el.flipH, el.flipV)
+    val hasVisualShape = el.fill !is PptxFill.None || (el.strokeColorHex != null && el.strokeWidthPt > 0f) || el.isConnector
+
+    val svgPart = if (hasVisualShape) buildShapeSvg(el, w, h) else ""
+    val textPart = if (el.paragraphs.any { p -> p.runs.any { it.text.isNotEmpty() } }) {
+      val justify = when (el.verticalAlign) {
+        "middle" -> "center"
+        "bottom" -> "flex-end"
+        else -> "flex-start"
+      }
+      val padT = EmuMetrics.ptToPx(el.insets.topPt)
+      val padR = EmuMetrics.ptToPx(el.insets.rightPt)
+      val padB = EmuMetrics.ptToPx(el.insets.bottomPt)
+      val padL = EmuMetrics.ptToPx(el.insets.leftPt)
+      // Counter-flip text if the shape container was flipped so text stays readable
+      val textFlip = buildTransformCss(0f, el.flipH, el.flipV)
+      val wrapStyle = if (el.wordWrap) "" else "white-space: nowrap;"
+      """<div class="shape-text" style="justify-content:$justify; padding:${fmt(padT)}px ${fmt(padR)}px ${fmt(padB)}px ${fmt(padL)}px; $textFlip $wrapStyle">${renderParagraphsHtml(el.paragraphs)}</div>"""
+    } else ""
+
+    return """<div class="el-box" style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; $boxTransform">$svgPart$textPart</div>"""
+  }
+
+  private fun buildShapeSvg(el: PptxShapeElement, w: Double, h: Double): String {
+    val uid = "s${(el.xEmu xor el.yEmu xor el.cxEmu).toString().replace("-", "n")}"
+    val defs = StringBuilder()
+    val fillAttr = when (val f = el.fill) {
+      PptxFill.None -> "none"
+      is PptxFill.Solid -> rgbaCss(f.hexColor, f.alpha)
+      is PptxFill.Gradient -> {
+        val rad = Math.toRadians(f.angleDeg.toDouble() - 90.0)
+        val x1 = (50.0 - 50.0 * kotlin.math.cos(rad)).coerceIn(0.0, 100.0)
+        val y1 = (50.0 - 50.0 * kotlin.math.sin(rad)).coerceIn(0.0, 100.0)
+        val x2 = (50.0 + 50.0 * kotlin.math.cos(rad)).coerceIn(0.0, 100.0)
+        val y2 = (50.0 + 50.0 * kotlin.math.sin(rad)).coerceIn(0.0, 100.0)
+        defs.append("""<linearGradient id="g$uid" x1="${fmt(x1)}%" y1="${fmt(y1)}%" x2="${fmt(x2)}%" y2="${fmt(y2)}%">""")
+        f.stops.forEach { st ->
+          defs.append("""<stop offset="${fmt(st.positionPercent)}%" stop-color="${safeColor(st.hexColor, "#FFFFFF")}" stop-opacity="${fmt(st.alpha)}"/>""")
+        }
+        defs.append("</linearGradient>")
+        "url(#g$uid)"
+      }
+      is PptxFill.Image -> {
+        val imgUrl = "$LOCAL_MEDIA_PREFIX${escapeAttr(f.mediaFileName)}"
+        defs.append("""<pattern id="p$uid" patternUnits="objectBoundingBox" width="1" height="1"><image href="$imgUrl" width="${fmt(w)}" height="${fmt(h)}" preserveAspectRatio="xMidYMid slice"/></pattern>""")
+        "url(#p$uid)"
+      }
+    }
+
+    val strokePx = if (el.strokeColorHex != null && el.strokeWidthPt > 0f) {
+      EmuMetrics.ptToPx(el.strokeWidthPt).coerceIn(0.8, 18.0)
+    } else 0.0
+    val strokeAttr = if (strokePx > 0.0 && el.strokeColorHex != null) {
+      rgbaCss(el.strokeColorHex, el.strokeAlpha)
+    } else "none"
+    val dashAttr = when (el.strokeDash) {
+      "dash", "lgDash" -> """stroke-dasharray="${fmt(strokePx * 4)} ${fmt(strokePx * 2.5)}""""
+      "sysDot", "dot" -> """stroke-dasharray="${fmt(strokePx * 1.4)} ${fmt(strokePx * 2)}""""
+      "dashDot" -> """stroke-dasharray="${fmt(strokePx * 4)} ${fmt(strokePx * 2)} ${fmt(strokePx * 1.2)} ${fmt(strokePx * 2)}""""
+      else -> ""
+    }
+
+    val markerAttrs = StringBuilder()
+    if (el.isConnector || el.presetGeom == "line" || el.presetGeom.contains("Connector", true)) {
+      if (el.tailArrow && strokeAttr != "none") {
+        defs.append("""<marker id="me$uid" viewBox="0 0 10 10" refX="8" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 0 1 L 10 5 L 0 9 z" fill="$strokeAttr"/></marker>""")
+        markerAttrs.append(""" marker-end="url(#me$uid)"""")
+      }
+      if (el.headArrow && strokeAttr != "none") {
+        defs.append("""<marker id="ms$uid" viewBox="0 0 10 10" refX="2" refY="5" markerWidth="6" markerHeight="6" orient="auto-start-reverse"><path d="M 10 1 L 0 5 L 10 9 z" fill="$strokeAttr"/></marker>""")
+        markerAttrs.append(""" marker-start="url(#ms$uid)"""")
+      }
+    }
+
+    val shapeTag = when (el.presetGeom) {
+      "line", "straightConnector1", "bentConnector2", "bentConnector3", "curvedConnector3" -> {
+        val y1 = if (h <= 4.0) h / 2.0 else 0.0
+        val y2 = if (h <= 4.0) h / 2.0 else h
+        val x1 = if (w <= 4.0) w / 2.0 else 0.0
+        val x2 = if (w <= 4.0) w / 2.0 else w
+        """<line x1="${fmt(x1)}" y1="${fmt(y1)}" x2="${fmt(x2)}" y2="${fmt(y2)}" stroke="$strokeAttr" stroke-width="${fmt(strokePx.coerceAtLeast(1.5))}" $dashAttr$markerAttrs/>"""
+      }
+      "ellipse", "oval" -> {
+        """<ellipse cx="${fmt(w / 2)}" cy="${fmt(h / 2)}" rx="${fmt(w / 2)}" ry="${fmt(h / 2)}" fill="$fillAttr" stroke="$strokeAttr" stroke-width="${fmt(strokePx)}" $dashAttr/>"""
+      }
+      "roundRect", "snip1Rect", "round1Rect", "round2SameRect" -> {
+        val r = (minOf(w, h) * (el.cornerRadiusRatio ?: 0.16f)).coerceIn(0.0, minOf(w, h) / 2.0)
+        """<rect x="0" y="0" width="${fmt(w)}" height="${fmt(h)}" rx="${fmt(r)}" ry="${fmt(r)}" fill="$fillAttr" stroke="$strokeAttr" stroke-width="${fmt(strokePx)}" $dashAttr/>"""
+      }
+      "triangle" -> polygonSvg(listOf(w * 0.5 to 0.0, w to h, 0.0 to h), fillAttr, strokeAttr, strokePx, dashAttr)
+      "rtTriangle" -> polygonSvg(listOf(0.0 to 0.0, w to h, 0.0 to h), fillAttr, strokeAttr, strokePx, dashAttr)
+      "diamond" -> polygonSvg(listOf(w * 0.5 to 0.0, w to h * 0.5, w * 0.5 to h, 0.0 to h * 0.5), fillAttr, strokeAttr, strokePx, dashAttr)
+      "pentagon", "homePlate" -> polygonSvg(
+        listOf(0.0 to 0.0, w * 0.78 to 0.0, w to h * 0.5, w * 0.78 to h, 0.0 to h),
+        fillAttr, strokeAttr, strokePx, dashAttr
+      )
+      "chevron" -> polygonSvg(
+        listOf(0.0 to 0.0, w * 0.76 to 0.0, w to h * 0.5, w * 0.76 to h, 0.0 to h, w * 0.24 to h * 0.5),
+        fillAttr, strokeAttr, strokePx, dashAttr
+      )
+      "hexagon" -> polygonSvg(
+        listOf(w * 0.22 to 0.0, w * 0.78 to 0.0, w to h * 0.5, w * 0.78 to h, w * 0.22 to h, 0.0 to h * 0.5),
+        fillAttr, strokeAttr, strokePx, dashAttr
+      )
+      "parallelogram" -> polygonSvg(
+        listOf(w * 0.2 to 0.0, w to 0.0, w * 0.8 to h, 0.0 to h),
+        fillAttr, strokeAttr, strokePx, dashAttr
+      )
+      "trapezoid" -> polygonSvg(
+        listOf(w * 0.18 to 0.0, w * 0.82 to 0.0, w to h, 0.0 to h),
+        fillAttr, strokeAttr, strokePx, dashAttr
+      )
+      "rightArrow" -> polygonSvg(
+        listOf(0.0 to h * 0.25, w * 0.64 to h * 0.25, w * 0.64 to 0.0, w to h * 0.5, w * 0.64 to h, w * 0.64 to h * 0.75, 0.0 to h * 0.75),
+        fillAttr, strokeAttr, strokePx, dashAttr
+      )
+      "leftArrow" -> polygonSvg(
+        listOf(w to h * 0.25, w * 0.36 to h * 0.25, w * 0.36 to 0.0, 0.0 to h * 0.5, w * 0.36 to h, w * 0.36 to h * 0.75, w to h * 0.75),
+        fillAttr, strokeAttr, strokePx, dashAttr
+      )
+      "upArrow" -> polygonSvg(
+        listOf(w * 0.5 to 0.0, w to h * 0.36, w * 0.75 to h * 0.36, w * 0.75 to h, w * 0.25 to h, w * 0.25 to h * 0.36, 0.0 to h * 0.36),
+        fillAttr, strokeAttr, strokePx, dashAttr
+      )
+      "downArrow" -> polygonSvg(
+        listOf(w * 0.25 to 0.0, w * 0.75 to 0.0, w * 0.75 to h * 0.64, w to h * 0.64, w * 0.5 to h, 0.0 to h * 0.64, w * 0.25 to h * 0.64),
+        fillAttr, strokeAttr, strokePx, dashAttr
+      )
+      "star5" -> {
+        val pts = (0 until 10).map { i ->
+          val rRatio = if (i % 2 == 0) 0.5 else 0.21
+          val angle = Math.toRadians(i * 36.0 - 90.0)
+          (w * 0.5 + w * rRatio * kotlin.math.cos(angle)) to (h * 0.5 + h * rRatio * kotlin.math.sin(angle))
+        }
+        polygonSvg(pts, fillAttr, strokeAttr, strokePx, dashAttr)
+      }
+      "plus" -> polygonSvg(
+        listOf(
+          w * 0.33 to 0.0, w * 0.67 to 0.0, w * 0.67 to h * 0.33, w to h * 0.33,
+          w to h * 0.67, w * 0.67 to h * 0.67, w * 0.67 to h, w * 0.33 to h,
+          w * 0.33 to h * 0.67, 0.0 to h * 0.67, 0.0 to h * 0.33, w * 0.33 to h * 0.33
+        ),
+        fillAttr, strokeAttr, strokePx, dashAttr
+      )
+      "wedgeRectCallout", "wedgeRoundRectCallout" -> polygonSvg(
+        listOf(
+          0.0 to 0.0, w to 0.0, w to h * 0.78, w * 0.42 to h * 0.78,
+          w * 0.22 to h, w * 0.26 to h * 0.78, 0.0 to h * 0.78
+        ),
+        fillAttr, strokeAttr, strokePx, dashAttr
+      )
+      else -> """<rect x="0" y="0" width="${fmt(w)}" height="${fmt(h)}" fill="$fillAttr" stroke="$strokeAttr" stroke-width="${fmt(strokePx)}" $dashAttr/>"""
+    }
+
+    val defsTag = if (defs.isNotEmpty()) "<defs>$defs</defs>" else ""
+    return """<svg class="shape-svg" viewBox="0 0 ${fmt(w)} ${fmt(h)}" preserveAspectRatio="none">$defsTag$shapeTag</svg>"""
+  }
+
+  private fun polygonSvg(
+    points: List<Pair<Double, Double>>,
+    fill: String,
+    stroke: String,
+    strokePx: Double,
+    dashAttr: String,
+  ): String {
+    val pts = points.joinToString(" ") { "${fmt(it.first)},${fmt(it.second)}" }
+    return """<polygon points="$pts" fill="$fill" stroke="$stroke" stroke-width="${fmt(strokePx)}" $dashAttr/>"""
+  }
+
+  private fun renderImageHtml(el: PptxImageElement): String {
+    val left = EmuMetrics.emuToPx(el.xEmu)
+    val top = EmuMetrics.emuToPx(el.yEmu)
+    val w = EmuMetrics.emuToPx(el.cxEmu).coerceAtLeast(2.0)
+    val h = EmuMetrics.emuToPx(el.cyEmu).coerceAtLeast(2.0)
+    val transform = buildTransformCss(el.rotationDeg, el.flipH, el.flipV)
+    val borderRadius = when (el.presetGeom) {
+      "ellipse", "oval" -> "border-radius: 50%;"
+      "roundRect" -> "border-radius: 12px;"
+      else -> ""
+    }
+    val borderCss = if (el.strokeColorHex != null && el.strokeWidthPt > 0f) {
+      "border: ${fmt(EmuMetrics.ptToPx(el.strokeWidthPt))}px solid ${safeColor(el.strokeColorHex, "#CBD5E1")};"
+    } else ""
+
+    val imgUrl = "$LOCAL_MEDIA_PREFIX${escapeAttr(el.mediaFileName)}"
+    val hasCrop = el.cropLeftPct > 0.5f || el.cropTopPct > 0.5f || el.cropRightPct > 0.5f || el.cropBottomPct > 0.5f
+    val imgStyle = if (hasCrop) {
+      val visW = (100f - el.cropLeftPct - el.cropRightPct).coerceAtLeast(10f)
+      val visH = (100f - el.cropTopPct - el.cropBottomPct).coerceAtLeast(10f)
+      val scaleW = (100f / visW) * 100f
+      val scaleH = (100f / visH) * 100f
+      val shiftX = -(el.cropLeftPct / visW) * 100f
+      val shiftY = -(el.cropTopPct / visH) * 100f
+      "position:absolute; width:${fmt(scaleW)}%; height:${fmt(scaleH)}%; left:${fmt(shiftX)}%; top:${fmt(shiftY)}%; display:block;"
+    } else {
+      "width:100%; height:100%; object-fit:fill; display:block;"
+    }
+
+    return """<div class="el-box" style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; overflow:hidden; $borderRadius $borderCss $transform"><img src="$imgUrl" alt="" decoding="async" style="$imgStyle"/></div>"""
+  }
+
+  private fun renderTableHtml(el: PptxTableElement, theme: PptxThemePalette): String {
+    val left = EmuMetrics.emuToPx(el.xEmu)
+    val top = EmuMetrics.emuToPx(el.yEmu)
+    val w = EmuMetrics.emuToPx(el.cxEmu).coerceAtLeast(10.0)
+    val h = EmuMetrics.emuToPx(el.cyEmu).coerceAtLeast(10.0)
+    val transform = buildTransformCss(el.rotationDeg, el.flipH, el.flipV)
+
+    val totalColEmu = el.colWidthsEmu.sum().coerceAtLeast(1L)
+    val colGroup = if (el.colWidthsEmu.isNotEmpty()) {
+      buildString {
+        append("<colgroup>")
+        el.colWidthsEmu.forEach { cw ->
+          val pct = (cw.toDouble() / totalColEmu.toDouble()) * 100.0
+          append("""<col style="width:${fmt(pct)}%"/>""")
+        }
+        append("</colgroup>")
+      }
+    } else ""
+
+    val accent1 = theme.resolveSchemeColor("accent1")
+    val defaultBorder = "1px solid #CBD5E1"
+    val rowsHtml = buildString {
+      el.rows.forEachIndexed { rIdx, row ->
+        val rowHeightPx = EmuMetrics.emuToPx(row.heightEmu).coerceAtLeast(16.0)
+        append("""<tr style="height:${fmt(rowHeightPx)}px;">""")
+        row.cells.forEach { cell ->
+          if (cell.hMerge || cell.vMerge) return@forEach
+          val bgCss = when {
+            cell.fillHex != null -> "background:${rgbaCss(cell.fillHex, cell.fillAlpha)};"
+            rIdx == 0 && el.firstRowAccent -> "background:${rgbaCss(accent1, 0.18f)};"
+            el.bandRows && rIdx % 2 == 1 -> "background:rgba(148,163,184,0.09);"
+            else -> "background:#FFFFFF;"
+          }
+          val bTop = cellBorderCss(cell.borderTop) ?: defaultBorder
+          val bRight = cellBorderCss(cell.borderRight) ?: defaultBorder
+          val bBottom = cellBorderCss(cell.borderBottom) ?: defaultBorder
+          val bLeft = cellBorderCss(cell.borderLeft) ?: defaultBorder
+          val padT = EmuMetrics.ptToPx(cell.insets.topPt)
+          val padR = EmuMetrics.ptToPx(cell.insets.rightPt)
+          val padB = EmuMetrics.ptToPx(cell.insets.bottomPt)
+          val padL = EmuMetrics.ptToPx(cell.insets.leftPt)
+          val colspanAttr = if (cell.gridSpan > 1) """ colspan="${cell.gridSpan}"""" else ""
+          val rowspanAttr = if (cell.rowSpan > 1) """ rowspan="${cell.rowSpan}"""" else ""
+          append(
+            """<td$colspanAttr$rowspanAttr style="$bgCss border-top:$bTop; border-right:$bRight; border-bottom:$bBottom; border-left:$bLeft; vertical-align:${cell.verticalAlign}; padding:${fmt(padT)}px ${fmt(padR)}px ${fmt(padB)}px ${fmt(padL)}px;">${renderParagraphsHtml(cell.paragraphs)}</td>"""
+          )
+        }
+        append("</tr>")
+      }
+    }
+
+    return """<div class="el-box" style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; $transform"><table class="pptx-table">$colGroup<tbody>$rowsHtml</tbody></table></div>"""
+  }
+
+  private fun cellBorderCss(border: PptxCellBorder?): String? {
+    if (border == null) return null
+    val style = when (border.dash) {
+      "dash", "lgDash" -> "dashed"
+      "dot", "sysDot" -> "dotted"
+      else -> "solid"
+    }
+    return "${fmt(EmuMetrics.ptToPx(border.widthPt).coerceIn(0.8, 5.0))}px $style ${safeColor(border.colorHex, "#94A3B8")}"
+  }
+
+  private fun renderParagraphsHtml(paragraphs: List<PptxParagraph>): String {
+    val sb = StringBuilder()
+    val autoCounters = HashMap<Int, Int>()
+    for (p in paragraphs) {
+      val padLeftPx = EmuMetrics.ptToPx(p.marginLeftPt.coerceAtLeast(p.level * 14f))
+      val spcBefPx = EmuMetrics.ptToPx(p.spaceBeforePt)
+      val spcAftPx = EmuMetrics.ptToPx(p.spaceAfterPt)
+      val lineHeightCss = p.lineSpacingPercent?.let { "line-height:${fmt(it / 100f * 1.15f)};" }.orEmpty()
+
+      val prefix = when {
+        p.autoNumType != null -> {
+          val cur = autoCounters[p.level]?.plus(1) ?: p.autoNumStartAt
+          autoCounters[p.level] = cur
+          formatAutoNum(p.autoNumType, cur) + " "
+        }
+        p.bulletChar != null -> "${escapeHtml(p.bulletChar)} "
+        else -> {
+          autoCounters.remove(p.level)
+          ""
+        }
+      }
+
+      sb.append("""<p class="para" style="text-align:${p.alignment}; padding-left:${fmt(padLeftPx)}px; margin-top:${fmt(spcBefPx)}px; margin-bottom:${fmt(spcAftPx)}px; $lineHeightCss">""")
+      if (p.runs.isEmpty()) {
+        sb.append("&nbsp;")
+      } else {
+        if (prefix.isNotEmpty()) {
+          val first = p.runs.first()
+          val szPx = EmuMetrics.ptToPx(first.fontSizePt)
+          sb.append("""<span style="font-size:${fmt(szPx)}px; color:${rgbaCss(first.colorHex, first.colorAlpha)}; font-weight:${if (first.isBold) "700" else "400"};">$prefix</span>""")
+        }
+        for (run in p.runs) {
+          if (run.isLineBreak) {
+            sb.append("<br/>")
+            continue
+          }
+          val szPx = EmuMetrics.ptToPx(run.fontSizePt)
+          val weight = if (run.isBold) "700" else "400"
+          val style = if (run.isItalic) "italic" else "normal"
+          val deco = when {
+            run.isUnderline && run.isStrike -> "underline line-through"
+            run.isUnderline -> "underline"
+            run.isStrike -> "line-through"
+            else -> "none"
+          }
+          val fontCss = run.fontFamily?.takeIf { it.isNotBlank() }?.let {
+            "font-family:'${escapeAttr(it)}', -apple-system, Roboto, sans-serif;"
+          }.orEmpty()
+          sb.append(
+            """<span style="font-size:${fmt(szPx)}px; font-weight:$weight; font-style:$style; text-decoration:$deco; color:${rgbaCss(run.colorHex, run.colorAlpha)}; $fontCss">${escapeHtml(run.text)}</span>"""
+          )
+        }
+      }
+      sb.append("</p>")
+    }
+    return sb.toString()
+  }
+
+  private fun formatAutoNum(type: String, number: Int): String = when {
+    type.startsWith("alphaLc") -> "${('a'.code + ((number - 1) % 26)).toChar()}."
+    type.startsWith("alphaUc") -> "${('A'.code + ((number - 1) % 26)).toChar()}."
+    type.startsWith("roman") -> "${toRoman(number)}."
+    type.contains("ParenR") -> "$number)"
+    else -> "$number."
+  }
+
+  private fun toRoman(n: Int): String {
+    if (n <= 0 || n > 50) return n.toString()
+    val vals = intArrayOf(50, 40, 10, 9, 5, 4, 1)
+    val syms = arrayOf("L", "XL", "X", "IX", "V", "IV", "I")
+    var rem = n
+    val sb = StringBuilder()
+    for (i in vals.indices) {
+      while (rem >= vals[i]) {
+        sb.append(syms[i])
+        rem -= vals[i]
+      }
+    }
+    return sb.toString()
+  }
+
+  private fun buildTransformCss(rotDeg: Float, flipH: Boolean, flipV: Boolean): String {
+    val ops = mutableListOf<String>()
+    if (kotlin.math.abs(rotDeg) > 0.1f) ops.add("rotate(${fmt(rotDeg)}deg)")
+    if (flipH) ops.add("scaleX(-1)")
+    if (flipV) ops.add("scaleY(-1)")
+    return if (ops.isEmpty()) "" else "transform: ${ops.joinToString(" ")};"
+  }
+
+  private fun rgbaCss(hex: String, alpha: Float): String {
+    val clean = safeColor(hex, "#1F2937").removePrefix("#")
+    val r = clean.substring(0, 2).toInt(16)
+    val g = clean.substring(2, 4).toInt(16)
+    val b = clean.substring(4, 6).toInt(16)
+    return if (alpha >= 0.995f) "#$clean" else "rgba($r,$g,$b,${fmt(alpha.coerceIn(0f, 1f))})"
+  }
+
+  private fun safeColor(hex: String, fallback: String): String {
+    val cleaned = hex.trim()
+    return if (Regex("^#[0-9A-Fa-f]{6}$").matches(cleaned)) cleaned else fallback
+  }
+
+  private fun escapeHtml(raw: String): String = buildString(raw.length + 16) {
+    for (ch in raw) {
+      when (ch) {
+        '&' -> append("&amp;")
+        '<' -> append("&lt;")
+        '>' -> append("&gt;")
+        '"' -> append("&quot;")
+        '\'' -> append("&#39;")
+        '\n' -> append("<br/>")
+        else -> append(ch)
+      }
+    }
+  }
+
+  private fun escapeAttr(raw: String): String =
+    raw.replace("&", "&amp;").replace("'", "&#39;").replace("\"", "&quot;").replace("<", "").replace(">", "")
+
+  private fun fmt(v: Double): String = String.format(Locale.US, "%.2f", v)
+  private fun fmt(v: Float): String = String.format(Locale.US, "%.2f", v)
+}

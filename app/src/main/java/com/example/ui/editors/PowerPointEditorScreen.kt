@@ -87,6 +87,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
@@ -95,12 +96,14 @@ import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -109,6 +112,8 @@ import androidx.compose.ui.unit.sp
 import com.example.data.model.OfficeDocument
 import com.example.data.util.LegacyOfficeReader
 import com.example.data.util.OfficeXmlCodec
+import com.example.data.util.PptxDeckDocument
+import com.example.data.util.PptxLayoutParser
 import com.example.data.util.PresentationModel
 import com.example.data.util.SlideAnimationTrigger
 import com.example.data.util.SlideData
@@ -145,8 +150,13 @@ fun PowerPointEditorScreen(
   onRename: (OfficeDocument) -> Unit,
   onShare: (OfficeDocument) -> Unit,
 ) {
+  val context = LocalContext.current
   var document by remember(docId) { mutableStateOf<OfficeDocument?>(null) }
   var isLoading by remember(docId) { mutableStateOf(true) }
+  var pptxDeck by remember(docId) { mutableStateOf<PptxDeckDocument?>(null) }
+  var isPcEditMode by rememberSaveable(docId) { mutableStateOf(false) }
+  var isPcSlideshowActive by rememberSaveable(docId) { mutableStateOf(false) }
+  var showLegacyPptDialog by remember(docId) { mutableStateOf(false) }
   var deck by remember(docId) {
     mutableStateOf(
       PresentationModel(
@@ -156,13 +166,21 @@ fun PowerPointEditorScreen(
       )
     )
   }
-  var selectedIndex by remember(docId) { mutableIntStateOf(0) }
+  var selectedIndex by rememberSaveable(docId) { mutableIntStateOf(0) }
+
+  // Automatically clean up extracted temporary ppt/media/* cache files when closing the document
+  DisposableEffect(pptxDeck?.cacheDirPath) {
+    val cachePath = pptxDeck?.cacheDirPath
+    onDispose {
+      PptxLayoutParser.cleanupCacheDir(cachePath, context.cacheDir)
+    }
+  }
 
   // Undo / Redo stacks
   val undoStack = remember(docId) { mutableStateListOf<PresentationModel>() }
   val redoStack = remember(docId) { mutableStateListOf<PresentationModel>() }
 
-  // Slide Show Launch State
+  // Slide Show Launch State (Editor fallback)
   var isSlideshowActive by remember { mutableStateOf(false) }
   var slideshowStartIndex by remember { mutableIntStateOf(0) }
   var slideshowPresenterMode by remember { mutableStateOf(false) }
@@ -199,22 +217,37 @@ fun PowerPointEditorScreen(
     isLoading = true
     val doc = loadDocument(docId)
     document = doc
-    deck = withContext(Dispatchers.IO) {
+    val (parsedPptx, parsedModel) = withContext(Dispatchers.IO) {
       val file = doc?.localOfflinePath?.let { File(it) }
       if (file != null && file.exists()) {
-        val nameLower = (doc.title + " " + file.name).lowercase()
-        if (nameLower.endsWith(".ppt")) {
+        val pcDeck = PptxLayoutParser.parsePptx(
+          file = file,
+          appCacheDir = context.cacheDir,
+          titleHint = doc.title,
+        )
+        val editModel = if (pcDeck.isLegacyPpt) {
           LegacyOfficeReader.readLegacyPptFile(file)
         } else {
           OfficeXmlCodec.readPptx(file)
         }
+        pcDeck to editModel
       } else {
-        PresentationModel(
+        null to PresentationModel(
           slides = listOf(SlideData(id = "s_0", title = "", bodyLines = emptyList(), layoutKind = SlideLayoutKind.BLANK)),
           theme = SlideThemeStyle.MINIMAL_WHITE,
           showSlideNumbers = false,
         )
       }
+    }
+    pptxDeck = parsedPptx
+    deck = parsedModel
+    if (parsedPptx?.isLegacyPpt == true) {
+      showLegacyPptDialog = true
+      isPcEditMode = true
+    } else if (parsedPptx != null && parsedPptx.slides.isNotEmpty()) {
+      isPcEditMode = false
+    } else {
+      isPcEditMode = true
     }
     selectedIndex = 0
     undoStack.clear()
@@ -288,7 +321,88 @@ fun PowerPointEditorScreen(
     }
   }
 
-  // Fullscreen PC Slide Show Player Mode
+  // Loading spinner while decoding .pptx layout
+  if (isLoading) {
+    Box(
+      modifier = Modifier
+        .fillMaxSize()
+        .background(MaterialTheme.colorScheme.background),
+      contentAlignment = Alignment.Center,
+    ) {
+      Column(horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(12.dp)) {
+        CircularProgressIndicator(color = SlideOrange)
+        Text(
+          text = "Đang tải bài trình chiếu PowerPoint...",
+          style = MaterialTheme.typography.bodyMedium,
+          color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
+      }
+    }
+    return
+  }
+
+  // Polite Vietnamese notice for legacy binary .ppt (97–2003) files
+  if (showLegacyPptDialog) {
+    AlertDialog(
+      onDismissRequest = { showLegacyPptDialog = false },
+      title = { Text("Định dạng PowerPoint cũ (.ppt)") },
+      text = {
+        Text(
+          "Tệp \"${document?.title.orEmpty()}\" thuộc định dạng nhị phân cũ (PowerPoint 97–2003). " +
+            "Để hiển thị bố cục, hình khối, bảng biểu và hình ảnh chuẩn nhất như bản PC, bạn hãy mở tệp trên PowerPoint máy tính và chọn Lưu dưới dạng .pptx.\n\n" +
+            "Bạn vẫn có thể xem nhanh nội dung văn bản đã trích xuất ngay trong Edu Office."
+        )
+      },
+      confirmButton = {
+        Button(
+          onClick = { showLegacyPptDialog = false },
+          modifier = Modifier.testTag("legacy_ppt_continue_btn"),
+        ) {
+          Text("Xem nội dung trích xuất")
+        }
+      },
+      dismissButton = {
+        TextButton(
+          onClick = {
+            showLegacyPptDialog = false
+            onBack()
+          },
+          modifier = Modifier.testTag("legacy_ppt_back_btn"),
+        ) {
+          Text("Quay lại")
+        }
+      },
+    )
+  }
+
+  // Fullscreen Landscape PC Slideshow Mode (for .pptx PC-Layout viewer)
+  val activePptxDeck = pptxDeck
+  if (isPcSlideshowActive && activePptxDeck != null && activePptxDeck.slides.isNotEmpty()) {
+    PptxPcSlideshowOverlay(
+      deck = activePptxDeck,
+      startIndex = selectedIndex,
+      onSlideChanged = { selectedIndex = it },
+      onExit = { isPcSlideshowActive = false },
+    )
+    return
+  }
+
+  // PC-Layout Normal View (default for every .pptx file)
+  if (!isPcEditMode && activePptxDeck != null && activePptxDeck.slides.isNotEmpty()) {
+    PptxPcNormalView(
+      document = document,
+      deck = activePptxDeck,
+      selectedIndex = selectedIndex,
+      onSelectSlide = { selectedIndex = it },
+      onStartSlideshow = { isPcSlideshowActive = true },
+      onSwitchToEditor = { isPcEditMode = true },
+      onBack = onBack,
+      onShare = onShare,
+    )
+    return
+  }
+
+  // Fullscreen PC Slide Show Player Mode (for editor/legacy mode)
   if (isSlideshowActive) {
     PowerPointSlideshowPlayer(
       deck = deck,
