@@ -4,24 +4,21 @@ import java.util.Locale
 import kotlin.math.roundToInt
 
 /**
- * 100% offline HTML5 + CSS3 + JS PC-Layout Excel worksheet renderer (strictly Read-Only).
+ * 100% offline HTML5 + CSS3 + JS PC-Layout Excel worksheet renderer supporting both Read-Only & Edit Modes.
  * - Zero CDN, zero external scripts/fonts/CSS.
- * - Strict Read-Only: contenteditable="false" on table and every cell.
- * - Anti-breakout layout: table-layout: fixed; width: max-content; exact <colgroup> & row heights;
- *   white-space: nowrap unless wrapText="1" (or explicit '\n'); merged cells inherit full outer borders.
- * - STRICT Freeze Panes:
- *   + When frozenRows == 0 && frozenCols == 0: ZERO position: sticky anywhere — entire sheet scrolls freely.
- *   + When frozenRows > 0 or frozenCols > 0: ONLY freeze exact frozenRows/frozenCols with exact cumulative
- *     pixel offsets, opaque backgrounds, and proper layered z-index.
- * - Smooth 50%..250% zoom via toolbar (- / 100% / +) and two-finger pinch without clipping left/top edges.
- * - Progressive row chunking for large sheets (> 2,000 rows: 500 rows per batch).
+ * - Wide PC grid canvas (minimum 26 cols A->Z x 100 rows 1->100), plus neat +50 rows / +10 cols edge buttons.
+ * - Touch drag-resize handles on column (A|B) and row (1|2) header dividers; double-tap column divider for AutoFit.
+ * - AutoFilter dropdown arrows on header row cells when AutoFilter is active.
+ * - Toggleable Gridlines, Headings (A,B,C / 1,2,3), and Show Formulas mode.
+ * - Formula cell/range picking mode when editing a formula in the fx bar.
+ * - STRICT Freeze Panes: ZERO position: sticky when frozenRows == 0 && frozenCols == 0.
  */
 object XlsxPcHtmlRenderer {
   const val LOCAL_BASE_URL = "https://xlsx.local/"
   const val LARGE_SHEET_ROW_THRESHOLD = 2000
   const val ROW_CHUNK_SIZE = 500
   private const val ROW_HEADER_WIDTH_PX = 46
-  private const val COL_HEADER_HEIGHT_PX = 26
+  private const val COL_HEADER_HEIGHT_PX = 28
 
   fun initialVisibleRowsFor(sheet: XlsxWorksheet): Int {
     return if (sheet.rowCount > LARGE_SHEET_ROW_THRESHOLD) {
@@ -37,6 +34,10 @@ object XlsxPcHtmlRenderer {
     visibleRowLimit: Int,
     isDarkTheme: Boolean = false,
     isEditMode: Boolean = false,
+    showGridlines: Boolean = true,
+    showHeadings: Boolean = true,
+    showFormulas: Boolean = false,
+    formulaPickMode: Boolean = false,
     initialRange: XlsxRange? = null,
     initialScrollX: Int = 0,
     initialScrollY: Int = 0,
@@ -45,7 +46,6 @@ object XlsxPcHtmlRenderer {
     val colsToRender = sheet.colCount.coerceAtLeast(1)
     val remainingRows = (sheet.rowCount - rowsToRender).coerceAtLeast(0)
 
-    // Precompute merge master lookup and slave skip set
     val mergeMasters = HashMap<Long, XlsxMergeRegion>(sheet.merges.size * 2)
     val mergeSlaves = HashSet<Long>(sheet.merges.size * 4)
     for (m in sheet.merges) {
@@ -63,22 +63,23 @@ object XlsxPcHtmlRenderer {
       }
     }
 
-    // Precompute visible columns and exact cumulative left offsets for frozen columns
     val colWidths = IntArray(colsToRender) { c ->
       if (c in sheet.hiddenCols) 0 else (sheet.colWidthsPx[c] ?: sheet.defaultColWidthPx)
     }
+    val rowHeaderW = if (showHeadings) ROW_HEADER_WIDTH_PX else 0
+    val colHeaderH = if (showHeadings) COL_HEADER_HEIGHT_PX else 0
+
     val frozenCols = sheet.frozenCols.coerceIn(0, (colsToRender - 1).coerceAtLeast(0))
     val frozenColLeftPx = IntArray(frozenCols)
-    var accLeft = ROW_HEADER_WIDTH_PX
+    var accLeft = rowHeaderW
     for (c in 0 until frozenCols) {
       frozenColLeftPx[c] = accLeft
       accLeft += colWidths[c]
     }
 
-    // Precompute exact cumulative top offsets for frozen rows
     val frozenRows = sheet.frozenRows.coerceIn(0, (rowsToRender - 1).coerceAtLeast(0))
     val frozenRowTopPx = IntArray(frozenRows)
-    var accTop = COL_HEADER_HEIGHT_PX
+    var accTop = colHeaderH
     for (r in 0 until frozenRows) {
       frozenRowTopPx[r] = accTop
       val rowH = if (r in sheet.hiddenRows) 0 else (sheet.rowHeightsPx[r] ?: sheet.defaultRowHeightPx)
@@ -89,77 +90,45 @@ object XlsxPcHtmlRenderer {
     val hasFrozenCols = frozenCols > 0
     val hasAnyFreeze = hasFrozenRows || hasFrozenCols
 
-    // Build stylesheet rules for cell styles once to keep HTML compact and fast
     val styleClassesCss = buildStyleClassesCss(workbook.styles)
 
-    // Chrome palette respects app's Light/Dark theme setting while keeping spreadsheet canvas authentic
     val chromeBg = if (isDarkTheme) "#1E293B" else "#F3F4F6"
     val chromeHeaderBg = if (isDarkTheme) "#273549" else "#F1F5F9"
     val chromeHeaderText = if (isDarkTheme) "#E2E8F0" else "#334155"
     val chromeHeaderBorder = if (isDarkTheme) "#475569" else "#CBD5E1"
     val sheetCanvasBg = if (isDarkTheme) "#0F172A" else "#FFFFFF"
-    val gridlineColor = if (isDarkTheme) "#334155" else "#E2E8F0"
+    val gridlineColor = if (!showGridlines) "transparent" else if (isDarkTheme) "#334155" else "#E2E8F0"
     val defaultCellBg = if (isDarkTheme) "#111827" else "#FFFFFF"
     val defaultCellText = if (isDarkTheme) "#F1F5F9" else "#111827"
 
-    // Sticky rules are emitted ONLY when the sheet defines frozen rows/cols.
-    // When frozenRows == 0 && frozenCols == 0, ZERO position: sticky rules exist in the document.
     val stickyCss = if (hasAnyFreeze) {
       buildString {
         if (hasFrozenRows && hasFrozenCols) {
-          append(
-            """
-            th.corner-th { position: sticky; top: 0; left: 0; z-index: 50; }
-            """.trimIndent()
-          )
-          append('\n')
+          append("th.corner-th { position: sticky; top: 0; left: 0; z-index: 50; }\n")
         } else if (hasFrozenRows) {
           append("th.corner-th { position: sticky; top: 0; z-index: 40; }\n")
         } else if (hasFrozenCols) {
           append("th.corner-th { position: sticky; left: 0; z-index: 40; }\n")
         }
-
         if (hasFrozenRows) {
-          append(
-            """
-            th.col-th { position: sticky; top: 0; z-index: 30; }
-            th.row-th.fr-tr { position: sticky; z-index: 42; }
-            td.c.fr { position: sticky; z-index: 22; }
-            """.trimIndent()
-          )
-          append('\n')
+          append("th.col-th { position: sticky; top: 0; z-index: 30; }\n")
+          append("th.row-th.fr-tr { position: sticky; z-index: 42; }\n")
+          append("td.c.fr { position: sticky; z-index: 22; }\n")
         }
         if (hasFrozenCols) {
-          append(
-            """
-            th.row-th { position: sticky; left: 0; z-index: 30; }
-            th.col-th.fc-th { position: sticky; z-index: 42; }
-            td.c.fc { position: sticky; z-index: 22; }
-            """.trimIndent()
-          )
-          append('\n')
+          append("th.row-th { position: sticky; left: 0; z-index: 30; }\n")
+          append("th.col-th.fc-th { position: sticky; z-index: 42; }\n")
+          append("td.c.fc { position: sticky; z-index: 22; }\n")
         }
         if (hasFrozenRows && hasFrozenCols) {
-          append(
-            """
-            th.col-th.fc-th { top: 0; z-index: 46; }
-            th.row-th.fr-tr { left: 0; z-index: 46; }
-            td.c.frc { position: sticky; z-index: 35; }
-            """.trimIndent()
-          )
-          append('\n')
+          append("th.col-th.fc-th { top: 0; z-index: 46; }\n")
+          append("th.row-th.fr-tr { left: 0; z-index: 46; }\n")
+          append("td.c.frc { position: sticky; z-index: 35; }\n")
         }
-        append(
-          """
-          td.c.fr.selected, td.c.fc.selected { position: sticky; z-index: 32; }
-          td.c.frc.selected { position: sticky; z-index: 38; }
-          """.trimIndent()
-        )
-        append('\n')
+        append("td.c.fr.selected, td.c.fc.selected { position: sticky; z-index: 32; }\n")
+        append("td.c.frc.selected { position: sticky; z-index: 38; }\n")
       }
-    } else {
-      ""
-    }
+    } else ""
 
     val tableBorderCollapseCss = if (hasAnyFreeze) {
       "border-collapse: separate; border-spacing: 0;"
@@ -167,16 +136,20 @@ object XlsxPcHtmlRenderer {
       "border-collapse: collapse;"
     }
 
-    val colGroupHtml = buildString(colsToRender * 28) {
-      append("""<colgroup><col style="width:${ROW_HEADER_WIDTH_PX}px"/>""")
+    val colGroupHtml = buildString(colsToRender * 32) {
+      append("<colgroup>")
+      if (showHeadings) {
+        append("""<col style="width:${ROW_HEADER_WIDTH_PX}px"/>""")
+      }
       for (c in 0 until colsToRender) {
         if (c in sheet.hiddenCols) continue
-        append("""<col style="width:${colWidths[c]}px"/>""")
+        append("""<col id="col-el-$c" style="width:${colWidths[c]}px"/>""")
       }
+      append("""<col style="width:74px"/>""")
       append("</colgroup>")
     }
 
-    val headerRowHtml = buildString(colsToRender * 48) {
+    val headerRowHtml = if (!showHeadings) "" else buildString(colsToRender * 96) {
       append("""<thead><tr><th class="corner-th" id="corner-th"></th>""")
       for (c in 0 until colsToRender) {
         if (c in sheet.hiddenCols) continue
@@ -187,12 +160,21 @@ object XlsxPcHtmlRenderer {
           if (isFrozenCol && c == frozenCols - 1) append(" freeze-right")
         }
         val freezeStyle = if (isFrozenCol) """ style="left:${frozenColLeftPx[c]}px;"""" else ""
-        append("""<th class="col-th$freezeClass" data-col="$c"$freezeStyle>$colLetter</th>""")
+        append(
+          """<th class="col-th$freezeClass" data-col="$c"$freezeStyle>""" +
+            """<span class="col-lbl">$colLetter</span>""" +
+            """<span class="col-resizer" data-col="$c" title="Kéo đổi rộng / Chạm đúp AutoFit"></span>""" +
+            """</th>"""
+        )
       }
+      append("""<th class="expand-col-th" id="expand-col-btn" onclick="window.requestExpandCols()">+10 cột</th>""")
       append("</tr></thead>")
     }
 
-    val bodyRowsHtml = buildString(rowsToRender * colsToRender * 24) {
+    val filterRow = sheet.autoFilterRow
+    val activeFilterCols = sheet.activeColumnFilters.keys
+
+    val bodyRowsHtml = buildString(rowsToRender * colsToRender * 28) {
       append("<tbody>")
       for (r in 0 until rowsToRender) {
         if (r in sheet.hiddenRows) continue
@@ -210,8 +192,15 @@ object XlsxPcHtmlRenderer {
         }
         val rowMap = sheet.cellsByRow[r]
 
-        append("""<tr style="height:${rowH}px;">""")
-        append("""<th class="row-th$rowFreezeClass" data-row="$r"$rowNumStyle>${r + 1}</th>""")
+        append("""<tr id="row-tr-$r" style="height:${rowH}px;">""")
+        if (showHeadings) {
+          append(
+            """<th class="row-th$rowFreezeClass" data-row="$r"$rowNumStyle>""" +
+              """<span>${r + 1}</span>""" +
+              """<span class="row-resizer" data-row="$r"></span>""" +
+              """</th>"""
+          )
+        }
 
         for (c in 0 until colsToRender) {
           if (c in sheet.hiddenCols) continue
@@ -223,11 +212,15 @@ object XlsxPcHtmlRenderer {
           val styleIdx = cell?.styleIndex?.takeIf { it in workbook.styles.indices } ?: 0
           val style = workbook.styles.getOrNull(styleIdx)
           val isFrozenCol = hasFrozenCols && c < frozenCols
-          val display = cell?.displayText.orEmpty()
+          val display = if (showFormulas && !cell?.formula.isNullOrBlank()) {
+            cell?.formula.orEmpty()
+          } else {
+            cell?.displayText.orEmpty()
+          }
 
           val classes = StringBuilder("c")
           if (styleIdx > 0) classes.append(" s").append(styleIdx)
-          if (cell?.isNumeric == true && style?.horizontalAlign == null) classes.append(" num")
+          if (!showFormulas && cell?.isNumeric == true && style?.horizontalAlign == null) classes.append(" num")
           if (style?.wrapText != true && display.contains('\n')) classes.append(" nl")
           if (isFrozenRow && isFrozenCol) classes.append(" frc")
           else if (isFrozenRow) classes.append(" fr")
@@ -238,8 +231,6 @@ object XlsxPcHtmlRenderer {
           val inlineStyle = StringBuilder()
           if (isFrozenRow) inlineStyle.append("top:").append(rowFreezeTop).append("px;")
           if (isFrozenCol) inlineStyle.append("left:").append(frozenColLeftPx[c]).append("px;")
-
-          // Inherit outer borders from boundary cells of a merged region so outer borders are never lost
           if (merge != null) {
             appendMergedOuterBorders(inlineStyle, merge, style, sheet, workbook.styles)
           }
@@ -257,20 +248,34 @@ object XlsxPcHtmlRenderer {
           } else ""
           val styleAttr = if (inlineStyle.isNotEmpty()) """ style="$inlineStyle"""" else ""
 
-          append("""<td class="$classes" contenteditable="false" data-r="$r" data-c="$c" data-a="$addr"$formulaAttr$rawAttr$spanAttrs$styleAttr>${escapeHtml(display)}</td>""")
+          val filterBtnHtml = if (filterRow != null && r == filterRow) {
+            val activeCls = if (c in activeFilterCols) " filter-active" else ""
+            """<span class="filter-btn$activeCls" data-fcol="$c" onclick="event.stopPropagation();window.requestAutoFilter($c)">▾</span>"""
+          } else ""
+
+          append("""<td class="$classes" contenteditable="false" data-r="$r" data-c="$c" data-a="$addr"$formulaAttr$rawAttr$spanAttrs$styleAttr>${escapeHtml(display)}$filterBtnHtml</td>""")
         }
+        append("""<td class="edge-pad"></td>""")
         append("</tr>")
       }
       append("</tbody>")
     }
 
-    val loadMoreBannerHtml = if (remainingRows > 0) {
-      val nextBatch = minOf(ROW_CHUNK_SIZE, remainingRows)
-      """<div id="load-more-bar">
-        <span>Đang hiển thị <b>$rowsToRender</b> / <b>${sheet.rowCount}</b> dòng (tối ưu bộ nhớ)</span>
-        <button id="load-more-btn" type="button" onclick="window.requestLoadMore()">Tải thêm $nextBatch dòng</button>
-      </div>"""
-    } else ""
+    val footerControlsHtml = buildString {
+      append("""<div id="grid-footer-bar">""")
+      if (remainingRows > 0) {
+        val nextBatch = minOf(ROW_CHUNK_SIZE, remainingRows)
+        append("""<span>Đang hiển thị <b>$rowsToRender</b> / <b>${sheet.rowCount}</b> dòng</span>""")
+        append("""<button id="load-more-btn" class="footer-btn" type="button" onclick="window.requestLoadMore()">Tải thêm $nextBatch dòng</button>""")
+      } else {
+        append("""<span>Lưới PC: <b>${sheet.rowCount}</b> dòng × <b>${sheet.colCount}</b> cột</span>""")
+        append("""<div class="footer-actions">""")
+        append("""<button class="footer-btn" type="button" onclick="window.requestExpandRows()">+50 dòng</button>""")
+        append("""<button class="footer-btn secondary" type="button" onclick="window.requestExpandCols()">+10 cột</button>""")
+        append("""</div>""")
+      }
+      append("</div>")
+    }
 
     val initStartR = initialRange?.startRow ?: 0
     val initStartC = initialRange?.startCol ?: 0
@@ -320,6 +325,7 @@ object XlsxPcHtmlRenderer {
     border-bottom: 1px solid $chromeHeaderBorder;
   }
   th.col-th {
+    position: relative;
     height: ${COL_HEADER_HEIGHT_PX}px;
     background: $chromeHeaderBg;
     color: $chromeHeaderText;
@@ -331,8 +337,33 @@ object XlsxPcHtmlRenderer {
     border-bottom: 1px solid $chromeHeaderBorder;
     user-select: none;
     -webkit-user-select: none;
+    padding: 0 10px 0 4px;
+  }
+  th.expand-col-th {
+    height: ${COL_HEADER_HEIGHT_PX}px;
+    background: #ECFDF5;
+    color: #185C37;
+    font-weight: 700;
+    font-size: 11px;
+    text-align: center;
+    vertical-align: middle;
+    border-right: 1px solid $chromeHeaderBorder;
+    border-bottom: 1px solid $chromeHeaderBorder;
+    cursor: pointer;
+    user-select: none;
+  }
+  .col-resizer {
+    position: absolute;
+    top: 0;
+    right: -4px;
+    width: 12px;
+    height: 100%;
+    cursor: col-resize;
+    z-index: 36;
+    touch-action: none;
   }
   th.row-th {
+    position: relative;
     width: ${ROW_HEADER_WIDTH_PX}px;
     background: $chromeHeaderBg;
     color: $chromeHeaderText;
@@ -345,12 +376,23 @@ object XlsxPcHtmlRenderer {
     user-select: none;
     -webkit-user-select: none;
   }
+  .row-resizer {
+    position: absolute;
+    left: 0;
+    bottom: -4px;
+    width: 100%;
+    height: 10px;
+    cursor: row-resize;
+    z-index: 36;
+    touch-action: none;
+  }
   th.hdr-active {
     background: #D1FAE5 !important;
     color: #065F46 !important;
     border-color: #10B981 !important;
   }
   td.c {
+    position: relative;
     padding: 2px 5px;
     border-right: 1px solid $gridlineColor;
     border-bottom: 1px solid $gridlineColor;
@@ -362,26 +404,41 @@ object XlsxPcHtmlRenderer {
     text-overflow: clip;
     line-height: 1.25;
   }
-  td.c.num {
-    text-align: right;
+  td.edge-pad {
+    background: transparent;
+    border: none;
   }
-  td.c.nl {
-    white-space: pre;
+  td.c.num { text-align: right; }
+  td.c.nl { white-space: pre; }
+  .filter-btn {
+    position: absolute;
+    right: 2px;
+    top: 50%;
+    transform: translateY(-50%);
+    width: 16px;
+    height: 16px;
+    line-height: 15px;
+    text-align: center;
+    font-size: 10px;
+    border-radius: 3px;
+    background: rgba(148, 163, 184, 0.25);
+    color: #334155;
+    cursor: pointer;
+    z-index: 12;
+  }
+  .filter-btn.filter-active {
+    background: #185C37;
+    color: #FFFFFF;
   }
   $stickyCss
-  .freeze-bottom {
-    box-shadow: 0 2px 0 0 #185C37 !important;
-  }
-  .freeze-right {
-    box-shadow: 2px 0 0 0 #185C37 !important;
-  }
+  .freeze-bottom { box-shadow: 0 2px 0 0 #185C37 !important; }
+  .freeze-right { box-shadow: 2px 0 0 0 #185C37 !important; }
   td.c.in-range {
     box-shadow: inset 0 0 0 9999px rgba(24, 92, 55, 0.14);
   }
   td.c.selected {
     outline: 2.2px solid #185C37;
     outline-offset: -2px;
-    position: relative;
     z-index: 28;
   }
   td.c.search-hit {
@@ -409,25 +466,29 @@ object XlsxPcHtmlRenderer {
     outline: none;
     box-shadow: 0 4px 12px rgba(0, 0, 0, 0.22);
   }
-  #load-more-bar {
+  #grid-footer-bar {
     display: flex;
     align-items: center;
     justify-content: space-between;
     gap: 12px;
-    padding: 12px 16px;
+    padding: 10px 14px;
     background: $chromeHeaderBg;
     color: $chromeHeaderText;
     border-top: 1px solid $chromeHeaderBorder;
-    font-size: 13px;
+    font-size: 12px;
   }
-  #load-more-btn {
+  .footer-actions { display: flex; gap: 8px; }
+  .footer-btn {
     background: #185C37;
     color: #FFFFFF;
     border: none;
     border-radius: 8px;
-    padding: 8px 14px;
-    font-size: 13px;
+    padding: 7px 12px;
+    font-size: 12px;
     font-weight: 600;
+  }
+  .footer-btn.secondary {
+    background: #334155;
   }
   $styleClassesCss
 </style>
@@ -441,7 +502,7 @@ object XlsxPcHtmlRenderer {
       $bodyRowsHtml
     </table>
     <input id="inline-editor" type="text" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"/>
-    $loadMoreBannerHtml
+    $footerControlsHtml
   </div>
 </div>
 <script>
@@ -453,6 +514,8 @@ object XlsxPcHtmlRenderer {
 
   var editMode = ${if (isEditMode) "true" else "false"};
   var rangeSelectMode = false;
+  var formulaPickMode = ${if (formulaPickMode) "true" else "false"};
+  var formulaPickAnchor = null;
   var selectedCell = null;
   var activeColTh = null;
   var activeRowTh = null;
@@ -555,9 +618,7 @@ object XlsxPcHtmlRenderer {
   });
 
   inlineInput.addEventListener('blur', function() {
-    if (inlineTarget) {
-      closeInlineEditor(true);
-    }
+    if (inlineTarget) closeInlineEditor(true);
   });
 
   function selectCellEl(td, notify, extendRange) {
@@ -567,6 +628,22 @@ object XlsxPcHtmlRenderer {
     }
     var r = parseInt(td.getAttribute('data-r'), 10) || 0;
     var c = parseInt(td.getAttribute('data-c'), 10) || 0;
+    var addr = td.getAttribute('data-a') || 'A1';
+
+    if (formulaPickMode && editMode && notify) {
+      if (rangeSelectMode && formulaPickAnchor) {
+        paintRangeHighlight(formulaPickAnchor.r, formulaPickAnchor.c, r, c);
+        if (window.AndroidBridge && window.AndroidBridge.onFormulaRefPicked) {
+          window.AndroidBridge.onFormulaRefPicked(formulaPickAnchor.addr + ':' + addr);
+        }
+      } else {
+        formulaPickAnchor = { r: r, c: c, addr: addr };
+        if (window.AndroidBridge && window.AndroidBridge.onFormulaRefPicked) {
+          window.AndroidBridge.onFormulaRefPicked(addr);
+        }
+      }
+      return;
+    }
 
     if (extendRange && editMode) {
       rangeEnd = { r: r, c: c };
@@ -593,7 +670,6 @@ object XlsxPcHtmlRenderer {
     if (activeRowTh) activeRowTh.classList.add('hdr-active');
 
     if (notify && window.AndroidBridge) {
-      var addr = td.getAttribute('data-a') || 'A1';
       var formula = td.getAttribute('data-f') || '';
       var display = td.textContent || '';
       if (window.AndroidBridge.onCellSelected) {
@@ -606,6 +682,9 @@ object XlsxPcHtmlRenderer {
   }
 
   table.addEventListener('click', function(e) {
+    if (e.target && (e.target.classList.contains('col-resizer') || e.target.classList.contains('row-resizer') || e.target.classList.contains('filter-btn'))) {
+      return;
+    }
     var td = e.target.closest ? e.target.closest('td.c') : null;
     if (!td) return;
     var now = Date.now();
@@ -613,12 +692,103 @@ object XlsxPcHtmlRenderer {
     lastTapCell = td;
     lastTapTime = now;
 
-    if (editMode && isDoubleTap && !rangeSelectMode) {
+    if (editMode && !formulaPickMode && isDoubleTap && !rangeSelectMode) {
       selectCellEl(td, true, false);
       openInlineEditorFor(td);
       return;
     }
     selectCellEl(td, true, rangeSelectMode && editMode);
+  });
+
+  // Column & Row touch drag-resize + double-tap AutoFit on column header border
+  var resizingCol = null;
+  var resizingRow = null;
+  var resizeStartX = 0;
+  var resizeStartY = 0;
+  var resizeStartSize = 0;
+  var lastColBorderTap = { col: -1, time: 0 };
+
+  function startColResize(colIdx, clientX) {
+    var colEl = document.getElementById('col-el-' + colIdx);
+    if (!colEl) return;
+    resizingCol = { col: colIdx, el: colEl };
+    resizeStartX = clientX;
+    resizeStartSize = parseInt(colEl.style.width, 10) || 76;
+  }
+
+  function startRowResize(rowIdx, clientY) {
+    var trEl = document.getElementById('row-tr-' + rowIdx);
+    if (!trEl) return;
+    resizingRow = { row: rowIdx, el: trEl };
+    resizeStartY = clientY;
+    resizeStartSize = parseInt(trEl.style.height, 10) || 24;
+  }
+
+  table.addEventListener('touchstart', function(e) {
+    if (e.touches.length !== 1) return;
+    var t = e.target;
+    if (t && t.classList && t.classList.contains('col-resizer')) {
+      var colIdx = parseInt(t.getAttribute('data-col'), 10);
+      var now = Date.now();
+      if (lastColBorderTap.col === colIdx && (now - lastColBorderTap.time) < 360) {
+        lastColBorderTap = { col: -1, time: 0 };
+        if (window.AndroidBridge && window.AndroidBridge.onColumnAutoFit) {
+          window.AndroidBridge.onColumnAutoFit(colIdx);
+        }
+        e.preventDefault();
+        return;
+      }
+      lastColBorderTap = { col: colIdx, time: now };
+      startColResize(colIdx, e.touches[0].clientX);
+      e.preventDefault();
+    } else if (t && t.classList && t.classList.contains('row-resizer')) {
+      var rowIdx = parseInt(t.getAttribute('data-row'), 10);
+      startRowResize(rowIdx, e.touches[0].clientY);
+      e.preventDefault();
+    }
+  }, { passive: false });
+
+  table.addEventListener('dblclick', function(e) {
+    var t = e.target;
+    if (t && t.classList && t.classList.contains('col-resizer')) {
+      var colIdx = parseInt(t.getAttribute('data-col'), 10);
+      if (window.AndroidBridge && window.AndroidBridge.onColumnAutoFit) {
+        window.AndroidBridge.onColumnAutoFit(colIdx);
+      }
+    }
+  });
+
+  window.addEventListener('touchmove', function(e) {
+    if (resizingCol && e.touches.length === 1) {
+      e.preventDefault();
+      var dx = (e.touches[0].clientX - resizeStartX) / (currentZoom || 1.0);
+      var nextW = Math.min(520, Math.max(36, Math.round(resizeStartSize + dx)));
+      resizingCol.el.style.width = nextW + 'px';
+      resizingCol.latest = nextW;
+    } else if (resizingRow && e.touches.length === 1) {
+      e.preventDefault();
+      var dy = (e.touches[0].clientY - resizeStartY) / (currentZoom || 1.0);
+      var nextH = Math.min(320, Math.max(18, Math.round(resizeStartSize + dy)));
+      resizingRow.el.style.height = nextH + 'px';
+      resizingRow.latest = nextH;
+    }
+  }, { passive: false });
+
+  window.addEventListener('touchend', function() {
+    if (resizingCol) {
+      var doneCol = resizingCol;
+      resizingCol = null;
+      if (doneCol.latest && window.AndroidBridge && window.AndroidBridge.onColumnResized) {
+        window.AndroidBridge.onColumnResized(doneCol.col, doneCol.latest);
+      }
+    }
+    if (resizingRow) {
+      var doneRow = resizingRow;
+      resizingRow = null;
+      if (doneRow.latest && window.AndroidBridge && window.AndroidBridge.onRowResized) {
+        window.AndroidBridge.onRowResized(doneRow.row, doneRow.latest);
+      }
+    }
   });
 
   // Restore initial selection & range without resetting scroll
@@ -637,7 +807,6 @@ object XlsxPcHtmlRenderer {
     scroller.scrollTop = $initialScrollY;
   }
 
-  // Throttled scroll reporting for session resume & structural re-render scroll preservation
   var scrollTimer = null;
   scroller.addEventListener('scroll', function() {
     if (scrollTimer) return;
@@ -649,7 +818,6 @@ object XlsxPcHtmlRenderer {
     }, 180);
   }, { passive: true });
 
-  // Smooth two-finger pinch-to-zoom (50% .. 250%)
   var pinchStartDist = 0;
   var pinchStartZoom = 1.0;
 
@@ -678,6 +846,8 @@ object XlsxPcHtmlRenderer {
     editMode = !!enabled;
     if (!editMode) {
       rangeSelectMode = false;
+      formulaPickMode = false;
+      formulaPickAnchor = null;
       closeInlineEditor(false);
       clearRangeHighlight();
     }
@@ -685,6 +855,11 @@ object XlsxPcHtmlRenderer {
 
   window.setRangeSelectMode = function(enabled) {
     rangeSelectMode = !!enabled;
+  };
+
+  window.setFormulaPickMode = function(enabled) {
+    formulaPickMode = !!enabled;
+    if (!formulaPickMode) formulaPickAnchor = null;
   };
 
   window.setSelectionRange = function(r1, c1, r2, c2) {
@@ -700,9 +875,7 @@ object XlsxPcHtmlRenderer {
   };
 
   window.openInlineEditor = function() {
-    if (editMode && selectedCell) {
-      openInlineEditorFor(selectedCell);
-    }
+    if (editMode && selectedCell) openInlineEditorFor(selectedCell);
   };
 
   window.restoreScrollPos = function(x, y) {
@@ -712,18 +885,32 @@ object XlsxPcHtmlRenderer {
 
   window.setExcelZoom = function(scale) {
     var num = parseFloat(scale);
-    if (!isNaN(num)) {
-      applyZoom(num, true);
-    }
+    if (!isNaN(num)) applyZoom(num, true);
   };
 
-  window.resetExcelZoom = function() {
-    applyZoom(1.0, true);
-  };
+  window.resetExcelZoom = function() { applyZoom(1.0, true); };
 
   window.requestLoadMore = function() {
     if (window.AndroidBridge && window.AndroidBridge.onLoadMoreRows) {
       window.AndroidBridge.onLoadMoreRows();
+    }
+  };
+
+  window.requestExpandRows = function() {
+    if (window.AndroidBridge && window.AndroidBridge.onExpandRows) {
+      window.AndroidBridge.onExpandRows();
+    }
+  };
+
+  window.requestExpandCols = function() {
+    if (window.AndroidBridge && window.AndroidBridge.onExpandCols) {
+      window.AndroidBridge.onExpandCols();
+    }
+  };
+
+  window.requestAutoFilter = function(colIdx) {
+    if (window.AndroidBridge && window.AndroidBridge.onAutoFilterClick) {
+      window.AndroidBridge.onAutoFilterClick(colIdx);
     }
   };
 
@@ -745,11 +932,7 @@ object XlsxPcHtmlRenderer {
     var el = searchMatches[searchIdx];
     el.classList.add('search-current');
     selectCellEl(el, true, false);
-    try {
-      el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' });
-    } catch (err) {
-      el.scrollIntoView();
-    }
+    try { el.scrollIntoView({ behavior: 'smooth', block: 'center', inline: 'center' }); } catch (err) { el.scrollIntoView(); }
     if (window.AndroidBridge && window.AndroidBridge.onSearchStatus) {
       window.AndroidBridge.onSearchStatus(searchIdx + 1, searchMatches.length);
     }
@@ -759,9 +942,7 @@ object XlsxPcHtmlRenderer {
     clearSearchHighlights();
     var q = (rawQuery || '').trim().toLowerCase();
     if (!q) {
-      if (window.AndroidBridge && window.AndroidBridge.onSearchStatus) {
-        window.AndroidBridge.onSearchStatus(0, 0);
-      }
+      if (window.AndroidBridge && window.AndroidBridge.onSearchStatus) window.AndroidBridge.onSearchStatus(0, 0);
       return;
     }
     var cells = table.querySelectorAll('td.c');
@@ -774,31 +955,18 @@ object XlsxPcHtmlRenderer {
         searchMatches.push(td);
       }
     }
-    if (searchMatches.length > 0) {
-      focusSearchMatch(0);
-    } else if (window.AndroidBridge && window.AndroidBridge.onSearchStatus) {
-      window.AndroidBridge.onSearchStatus(0, 0);
-    }
+    if (searchMatches.length > 0) focusSearchMatch(0);
+    else if (window.AndroidBridge && window.AndroidBridge.onSearchStatus) window.AndroidBridge.onSearchStatus(0, 0);
   };
 
-  window.nextSearchMatch = function() {
-    if (searchMatches.length > 0) focusSearchMatch(searchIdx + 1);
-  };
-
-  window.prevSearchMatch = function() {
-    if (searchMatches.length > 0) focusSearchMatch(searchIdx - 1);
-  };
+  window.nextSearchMatch = function() { if (searchMatches.length > 0) focusSearchMatch(searchIdx + 1); };
+  window.prevSearchMatch = function() { if (searchMatches.length > 0) focusSearchMatch(searchIdx - 1); };
 })();
 </script>
 </body>
 </html>"""
   }
 
-  /**
-   * Ensures merged cells inherit outer border edges from boundary slave cells
-   * (e.g. right border from (startRow, endCol), bottom border from (endRow, startCol))
-   * so merged blocks never appear with missing right or bottom borders.
-   */
   private fun appendMergedOuterBorders(
     sb: StringBuilder,
     merge: XlsxMergeRegion,
@@ -852,7 +1020,6 @@ object XlsxPcHtmlRenderer {
       if (s.fillColorHex != null) {
         val fill = safeColor(s.fillColorHex, "#FFFFFF")
         rules.append("background-color:$fill;")
-        // If text color wasn't customized and fill is very light on dark theme, keep text dark for readability
         if (s.textColorHex == "#111827") {
           rules.append("color:#111827;")
         }
@@ -867,6 +1034,9 @@ object XlsxPcHtmlRenderer {
         "top" -> rules.append("vertical-align:top;")
         "middle" -> rules.append("vertical-align:middle;")
         else -> rules.append("vertical-align:bottom;")
+      }
+      if (s.indentLevel > 0) {
+        rules.append("padding-left:${5 + s.indentLevel * 10}px;")
       }
       if (s.wrapText) {
         rules.append("white-space:pre-wrap;word-break:break-word;overflow-wrap:break-word;")

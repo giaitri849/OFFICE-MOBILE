@@ -3,6 +3,7 @@ package com.example.ui.editors
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
+import android.graphics.Color as AndroidColor
 import android.net.Uri
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
@@ -10,8 +11,10 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -50,6 +53,7 @@ import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Save
+import androidx.compose.material.icons.rounded.SaveAs
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Visibility
@@ -101,11 +105,15 @@ import androidx.lifecycle.compose.LocalLifecycleOwner
 import com.example.data.model.DocumentSource
 import com.example.data.model.OfficeDocument
 import com.example.data.util.XlsxCellStyle
+import com.example.data.util.XlsxClipboardData
+import com.example.data.util.XlsxDataOps
 import com.example.data.util.XlsxEditEngine
+import com.example.data.util.XlsxFileSaver
+import com.example.data.util.XlsxFindMatch
 import com.example.data.util.XlsxPcHtmlRenderer
 import com.example.data.util.XlsxPcParser
+import com.example.data.util.XlsxPdfExporter
 import com.example.data.util.XlsxRange
-import com.example.data.util.XlsxSurgicalWriter
 import com.example.data.util.XlsxWorkSessionManager
 import com.example.data.util.XlsxWorkbookDocument
 import kotlinx.coroutines.Dispatchers
@@ -113,14 +121,13 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.io.FileInputStream
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import kotlin.math.roundToInt
 
 private val ExcelPcGreen = Color(0xFF185C37)
-private const val MAX_UNDO_STEPS = 40
+private const val MAX_UNDO_STEPS = 60
 
 private data class WorkbookUndoEntry(
   val workbook: XlsxWorkbookDocument,
@@ -129,18 +136,15 @@ private data class WorkbookUndoEntry(
 )
 
 /**
- * Unified PC-Layout Excel (.xlsx) Read-Only Viewer + Full Offline PC Edit Mode Screen:
- * - Always opens in Read-Only mode by default (zero accidental data changes, strict original Freeze Panes).
- * - Tapping the Pencil button (FAB or TopAppBar) smoothly activates PC Edit Mode WITHOUT reloading or losing scroll.
- * - Full PC editing suite: inline cell edit, live formulas (`fx`), Bold/Italic/Underline, font size, colors,
- *   alignments, wrap text, borders, merge/unmerge, number formats, insert/delete row/col, resize, freeze panes,
- *   sheet add/rename, and >= 30-step Undo/Redo.
- * - Automatic Work Session Auto-Save (`filesDir/excel_sessions/{sessionId}.json`) on 1.5s debounce, sheet switch,
- *   and `onPause()`/`onStop()`, plus 3-option Exit dialog.
- * - Surgical OOXML Round-Trip `.xlsx` Writer (Save As .xlsx via SAF or Overwrite Local with confirmation;
- *   Google Drive files are strictly read-only on Drive and only save local `.xlsx` copies or work sessions).
+ * Unified PC-Layout Excel (.xlsx) Read-Only Viewer + Full Offline 5-Tab PC Ribbon Editor:
+ * - Opens Read-Only by default with full-size PC grid (>= 26 cols x 100 rows) and strict Freeze Panes.
+ * - Tapping the Pencil button switches cleanly to Edit Mode with full 5-tab PC Ribbon
+ *   (`Trang đầu`, `Chèn`, `Công thức`, `Dữ liệu`, `Hiển thị & Tệp`), 35+ live Excel formulas,
+ *   clipboard & format painter, drag-resize & AutoFit, AutoFilter, Find & Replace, and 60-step Undo/Redo.
+ * - Exact original filename Save (in-place overwrite for local files, or `Documents/EduOffice/<exactName>` for Drive/read-only URIs)
+ *   plus dedicated Save As (`ActivityResultContracts.CreateDocument`), plus offline PDF export & Print.
  */
-@OptIn(ExperimentalMaterial3Api::class)
+@OptIn(ExperimentalMaterial3Api::class, ExperimentalFoundationApi::class)
 @Composable
 fun XlsxPcViewerScreen(
   document: OfficeDocument?,
@@ -167,6 +171,20 @@ fun XlsxPcViewerScreen(
   val scope = rememberCoroutineScope()
   val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
 
+  val isInitialDriveSource = document != null && (
+    document.source == DocumentSource.GOOGLE_DRIVE ||
+      document.source == DocumentSource.SHARED_LINK ||
+      !document.driveFileId.isNullOrBlank()
+    )
+
+  // Bound file identity (updated transparently after Drive -> Documents/EduOffice save or Save As)
+  var activeFileName by remember(workbook, sessionId) {
+    mutableStateOf(XlsxFileSaver.normalizeExactXlsxFileName(document?.title ?: workbook.title))
+  }
+  var activeUriStr by remember(workbook, sessionId) { mutableStateOf(document?.uriOrUrl) }
+  var activeLocalFile by remember(workbook, sessionId) { mutableStateOf(originalXlsxFile) }
+  var boundIsDriveReadOnly by remember(workbook, sessionId) { mutableStateOf(isInitialDriveSource) }
+
   // Working workbook & edit state
   var workingWorkbook by remember(workbook, sessionId) { mutableStateOf(workbook) }
   var modifiedSheetIndices by remember(workbook, sessionId) { mutableStateOf(initialModifiedSheets) }
@@ -176,9 +194,16 @@ fun XlsxPcViewerScreen(
   var lastAutoSavedTimeText by remember(workbook, sessionId) { mutableStateOf<String?>(null) }
   var isSavingXlsx by remember { mutableStateOf(false) }
 
-  // Undo / Redo stacks (>= 30 steps)
+  // Undo / Redo stacks (60 steps)
   val undoStack = remember(workbook, sessionId) { mutableStateListOf<WorkbookUndoEntry>() }
   val redoStack = remember(workbook, sessionId) { mutableStateListOf<WorkbookUndoEntry>() }
+
+  // Clipboard & Format Painter & View options
+  var clipboardData by remember(workbook, sessionId) { mutableStateOf<XlsxClipboardData?>(null) }
+  var formatPainterStyle by remember(workbook, sessionId) { mutableStateOf<XlsxCellStyle?>(null) }
+  var showGridlines by remember(workbook, sessionId) { mutableStateOf(true) }
+  var showHeadings by remember(workbook, sessionId) { mutableStateOf(true) }
+  var showFormulas by remember(workbook, sessionId) { mutableStateOf(false) }
 
   // Active sheet & progressive row loading
   var activeSheetIdx by remember(workbook, sessionId) {
@@ -197,8 +222,9 @@ fun XlsxPcViewerScreen(
   var selectedFormula by remember(workbook, safeSheetIdx) { mutableStateOf("") }
   var selectedDisplay by remember(workbook, safeSheetIdx) { mutableStateOf("") }
   var formulaBarDraft by remember(workbook, safeSheetIdx) { mutableStateOf("") }
+  var lastPickedFormulaRef by remember(workbook, safeSheetIdx) { mutableStateOf<String?>(null) }
 
-  // Tracked scroll coordinates per sheet (never reset when toggling Edit Mode)
+  // Tracked scroll coordinates per sheet
   var lastScrollX by remember(workbook, safeSheetIdx) {
     mutableIntStateOf(if (safeSheetIdx == initialActiveSheetIndex) initialScrollX else 0)
   }
@@ -224,12 +250,16 @@ fun XlsxPcViewerScreen(
   var showFunctionPicker by remember { mutableStateOf(false) }
   var showResizeDialog by remember { mutableStateOf(false) }
   var showRenameSheetDialog by remember { mutableStateOf(false) }
-  var showSaveOptionsDialog by remember { mutableStateOf(false) }
-  var showOverwriteConfirmDialog by remember { mutableStateOf(false) }
+  var showSheetTabMenuDialog by remember { mutableStateOf(false) }
+  var autoFilterColDialog by remember { mutableStateOf<Int?>(null) }
+  var showFindReplaceDialog by remember { mutableStateOf(false) }
+  var findReplaceMatches by remember { mutableStateOf<List<XlsxFindMatch>>(emptyList()) }
+  var findReplaceMatchIdx by remember { mutableIntStateOf(0) }
+  var showExportPdfDialog by remember { mutableStateOf(false) }
   var showUnsavedExitDialog by remember { mutableStateOf(false) }
   var exitAfterSave by remember { mutableStateOf(false) }
 
-  // Sync formula bar with selected cell whenever workbook or selection updates
+  // Sync formula bar with selected cell whenever workbook or selection changes
   LaunchedEffect(workingWorkbook, safeSheetIdx, selectionRange.startRow, selectionRange.startCol) {
     val cell = activeSheet.cellsByRow[selectionRange.startRow]?.get(selectionRange.startCol)
     val addr = cell?.address ?: "${XlsxPcParser.colIndexToLetters(selectionRange.startCol)}${selectionRange.startRow + 1}"
@@ -241,6 +271,7 @@ fun XlsxPcViewerScreen(
       cell != null && cell.isNumeric && cell.rawValue.isNotBlank() -> cell.rawValue
       else -> cell?.displayText.orEmpty()
     }
+    lastPickedFormulaRef = null
   }
 
   LaunchedEffect(safeSheetIdx) {
@@ -249,20 +280,11 @@ fun XlsxPcViewerScreen(
     searchCurrentMatch = 0
     searchTotalMatches = 0
     rangeSelectMode = false
+    formatPainterStyle = null
+    lastPickedFormulaRef = null
   }
 
-  val isDriveLinked = document != null && (
-    document.source == DocumentSource.GOOGLE_DRIVE ||
-      document.source == DocumentSource.SHARED_LINK ||
-      !document.driveFileId.isNullOrBlank()
-    )
-
-  val canOverwriteLocal = !isDriveLinked && (
-    (document?.uriOrUrl?.startsWith("content://") == true) ||
-      (originalXlsxFile != null && originalXlsxFile.exists())
-    )
-
-  val docTitle = document?.title ?: workingWorkbook.title
+  val docTitle = activeFileName
 
   // Helper: persist auto-save draft session snapshot on Dispatchers.IO
   suspend fun persistWorkSessionNow(showToast: Boolean = false) {
@@ -271,8 +293,8 @@ fun XlsxPcViewerScreen(
       sessionId = sessionId,
       docId = document?.id.orEmpty(),
       fileName = docTitle,
-      sourceUri = document?.uriOrUrl ?: originalXlsxFile?.absolutePath ?: docTitle,
-      localOfflinePath = document?.localOfflinePath ?: originalXlsxFile?.absolutePath,
+      sourceUri = activeUriStr ?: activeLocalFile?.absolutePath ?: docTitle,
+      localOfflinePath = activeLocalFile?.absolutePath ?: document?.localOfflinePath,
       sourceType = document?.source?.name ?: "LOCAL",
       driveFileId = document?.driveFileId,
       workbook = workingWorkbook,
@@ -301,7 +323,7 @@ fun XlsxPcViewerScreen(
     }
   }
 
-  // Lifecycle Auto-Save on ON_PAUSE / ON_STOP so work is never lost if user switches apps
+  // Lifecycle Auto-Save on ON_PAUSE / ON_STOP
   DisposableEffect(lifecycleOwner, hasUnsavedChanges, editRevision, safeSheetIdx) {
     val observer = LifecycleEventObserver { _, event ->
       if ((event == Lifecycle.Event.ON_PAUSE || event == Lifecycle.Event.ON_STOP) && hasUnsavedChanges) {
@@ -309,8 +331,8 @@ fun XlsxPcViewerScreen(
           sessionId = sessionId,
           docId = document?.id.orEmpty(),
           fileName = docTitle,
-          sourceUri = document?.uriOrUrl ?: originalXlsxFile?.absolutePath ?: docTitle,
-          localOfflinePath = document?.localOfflinePath ?: originalXlsxFile?.absolutePath,
+          sourceUri = activeUriStr ?: activeLocalFile?.absolutePath ?: docTitle,
+          localOfflinePath = activeLocalFile?.absolutePath ?: document?.localOfflinePath,
           sourceType = document?.source?.name ?: "LOCAL",
           driveFileId = document?.driveFileId,
           workbook = workingWorkbook,
@@ -331,7 +353,12 @@ fun XlsxPcViewerScreen(
     }
   }
 
-  // Apply mutation with 40-step Undo stack
+  fun pushUndoSnapshot() {
+    if (undoStack.size >= MAX_UNDO_STEPS) undoStack.removeAt(0)
+    undoStack.add(WorkbookUndoEntry(workingWorkbook, modifiedSheetIndices, safeSheetIdx))
+    redoStack.clear()
+  }
+
   fun applyWorkbookMutation(
     markSheetIdx: Int = safeSheetIdx,
     mutator: (XlsxWorkbookDocument) -> XlsxWorkbookDocument,
@@ -340,9 +367,7 @@ fun XlsxPcViewerScreen(
       Toast.makeText(context, "Không thể thực hiện thao tác: ${err.localizedMessage ?: "Lỗi"}", Toast.LENGTH_SHORT).show()
       return
     }
-    if (undoStack.size >= MAX_UNDO_STEPS) undoStack.removeAt(0)
-    undoStack.add(WorkbookUndoEntry(workingWorkbook, modifiedSheetIndices, safeSheetIdx))
-    redoStack.clear()
+    pushUndoSnapshot()
     workingWorkbook = next
     modifiedSheetIndices = modifiedSheetIndices + markSheetIdx
     hasUnsavedChanges = true
@@ -372,16 +397,31 @@ fun XlsxPcViewerScreen(
   }
 
   fun commitCellEdit(r: Int, c: Int, newValue: String) {
+    lastPickedFormulaRef = null
     applyWorkbookMutation(safeSheetIdx) { wb ->
       XlsxEditEngine.editCell(wb, safeSheetIdx, r, c, newValue)
     }
   }
 
-  // SAF CreateDocument launcher for "Lưu bản sao mới (Save As .xlsx)"
+  fun insertPickedFormulaRef(ref: String) {
+    val draft = formulaBarDraft
+    val updated = when {
+      draft.endsWith("()") -> draft.dropLast(1) + "$ref)"
+      lastPickedFormulaRef != null && draft.endsWith(lastPickedFormulaRef!!) -> {
+        draft.dropLast(lastPickedFormulaRef!!.length) + ref
+      }
+      draft.isNotEmpty() && draft.last() in charArrayOf('(', ',', ';', '=', '+', '-', '*', '/', '^', '&', ':', '>', '<') -> {
+        draft + ref
+      }
+      else -> "$draft,$ref"
+    }
+    lastPickedFormulaRef = ref
+    formulaBarDraft = updated
+  }
+
+  // Dedicated Save As (SAF CreateDocument pre-filled with exact current filename)
   val saveAsLauncher = rememberLauncherForActivityResult(
-    contract = ActivityResultContracts.CreateDocument(
-      "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
-    ),
+    contract = ActivityResultContracts.CreateDocument(XlsxFileSaver.XLSX_MIME_TYPE),
   ) { targetUri: Uri? ->
     if (targetUri == null) {
       exitAfterSave = false
@@ -389,32 +429,34 @@ fun XlsxPcViewerScreen(
     }
     scope.launch {
       isSavingXlsx = true
-      val saveResult = withContext(Dispatchers.IO) {
-        runCatching {
-          val tmpOut = File(context.cacheDir, "xlsx_export_${System.currentTimeMillis()}.xlsx")
-          try {
-            XlsxSurgicalWriter.writeRoundTripToFile(
-              originalXlsxFile = originalXlsxFile,
-              workbook = workingWorkbook,
-              modifiedSheetIndices = modifiedSheetIndices,
-              targetFile = tmpOut,
-            ).getOrThrow()
-            context.contentResolver.openOutputStream(targetUri, "wt")?.use { out ->
-              FileInputStream(tmpOut).use { inp -> inp.copyTo(out) }
-              out.flush()
-            } ?: error("Không thể mở luồng ghi tệp được chọn.")
+      val res = withContext(Dispatchers.IO) {
+        XlsxFileSaver.saveAsToUri(
+          context = context,
+          originalXlsxFile = activeLocalFile,
+          targetUri = targetUri,
+          fallbackName = activeFileName,
+          workbook = workingWorkbook,
+          modifiedSheetIndices = modifiedSheetIndices,
+        ).also { outcome ->
+          if (outcome.isSuccess) {
             XlsxWorkSessionManager.deleteSession(context.filesDir, sessionId)
-          } finally {
-            if (tmpOut.exists()) tmpOut.delete()
           }
         }
       }
       isSavingXlsx = false
-      saveResult.onSuccess {
+      res.onSuccess { outcome ->
+        activeFileName = outcome.savedFileName
+        activeUriStr = outcome.savedUriStr ?: activeUriStr
+        activeLocalFile = outcome.savedLocalFile ?: activeLocalFile
+        boundIsDriveReadOnly = false
         hasUnsavedChanges = false
         modifiedSheetIndices = emptySet()
         onSessionsChanged()
-        Toast.makeText(context, "Đã lưu file .xlsx chuẩn PC thành công!", Toast.LENGTH_LONG).show()
+        Toast.makeText(
+          context,
+          "Đã lưu bản sao mới: ${outcome.savedFileName}",
+          Toast.LENGTH_LONG,
+        ).show()
         if (exitAfterSave) {
           exitAfterSave = false
           onBack()
@@ -423,7 +465,7 @@ fun XlsxPcViewerScreen(
         exitAfterSave = false
         Toast.makeText(
           context,
-          "Lỗi khi lưu .xlsx: ${err.localizedMessage ?: "Vui lòng thử lại"}",
+          "Lỗi khi Lưu thành (Save As): ${err.localizedMessage ?: "Vui lòng thử lại"}",
           Toast.LENGTH_LONG,
         ).show()
       }
@@ -431,84 +473,53 @@ fun XlsxPcViewerScreen(
   }
 
   fun launchSaveAsPicker() {
-    val cleanBase = docTitle
-      .removeSuffix(".xlsx")
-      .removeSuffix(".XLSX")
-      .removeSuffix(".xls")
-      .trim()
-      .ifBlank { "Bang_tinh" }
-    saveAsLauncher.launch("${cleanBase}_edited.xlsx")
+    saveAsLauncher.launch(XlsxFileSaver.normalizeExactXlsxFileName(activeFileName))
   }
 
-  fun performOverwriteOriginalLocal() {
+  fun performDirectSave(exitAfter: Boolean) {
     scope.launch {
       isSavingXlsx = true
       val res = withContext(Dispatchers.IO) {
-        runCatching {
-          val tmpOut = File(context.cacheDir, "xlsx_overwrite_${System.currentTimeMillis()}.xlsx")
-          try {
-            XlsxSurgicalWriter.writeRoundTripToFile(
-              originalXlsxFile = originalXlsxFile,
-              workbook = workingWorkbook,
-              modifiedSheetIndices = modifiedSheetIndices,
-              targetFile = tmpOut,
-            ).getOrThrow()
-
-            val uriStr = document?.uriOrUrl.orEmpty()
-            var wroteExternal = false
-            if (uriStr.startsWith("content://")) {
-              val opened = runCatching {
-                context.contentResolver.openOutputStream(Uri.parse(uriStr), "wt")?.use { out ->
-                  FileInputStream(tmpOut).use { inp -> inp.copyTo(out) }
-                  out.flush()
-                  true
-                } ?: false
-              }.getOrDefault(false)
-              wroteExternal = opened
-              if (!opened) {
-                error("NO_WRITE_PERMISSION")
-              }
-            }
-
-            // Always sync local cache/offline copy as well so reopening immediately reflects saved data
-            if (originalXlsxFile != null && originalXlsxFile.parentFile?.exists() == true) {
-              tmpOut.copyTo(originalXlsxFile, overwrite = true)
-            } else if (!wroteExternal) {
-              error("Không tìm thấy tệp gốc để ghi đè.")
-            }
-
+        XlsxFileSaver.saveKeepingOriginalName(
+          context = context,
+          originalXlsxFile = activeLocalFile,
+          activeUriStr = activeUriStr,
+          exactFileName = activeFileName,
+          isDriveSource = boundIsDriveReadOnly,
+          workbook = workingWorkbook,
+          modifiedSheetIndices = modifiedSheetIndices,
+        ).also { outcome ->
+          if (outcome.isSuccess) {
             XlsxWorkSessionManager.deleteSession(context.filesDir, sessionId)
-          } finally {
-            if (tmpOut.exists()) tmpOut.delete()
           }
         }
       }
       isSavingXlsx = false
-      res.onSuccess {
+      res.onSuccess { outcome ->
+        activeFileName = outcome.savedFileName
+        activeUriStr = outcome.savedUriStr ?: activeUriStr
+        activeLocalFile = outcome.savedLocalFile ?: activeLocalFile
+        boundIsDriveReadOnly = false
         hasUnsavedChanges = false
         modifiedSheetIndices = emptySet()
         onSessionsChanged()
-        Toast.makeText(context, "Đã lưu đè tệp gốc .xlsx thành công!", Toast.LENGTH_LONG).show()
-        if (exitAfterSave) {
+        val msg = if (outcome.savedToDocumentsFolder) {
+          "Đã giữ nguyên tên và lưu tại Documents/EduOffice/${outcome.savedFileName}"
+        } else {
+          "Đã lưu tệp ${outcome.savedFileName} thành công!"
+        }
+        Toast.makeText(context, msg, Toast.LENGTH_LONG).show()
+        if (exitAfter) {
           exitAfterSave = false
           onBack()
         }
       }.onFailure { err ->
-        if (err.message == "NO_WRITE_PERMISSION") {
-          Toast.makeText(
-            context,
-            "Hệ thống không cấp quyền ghi đè tệp gốc — hãy chọn vị trí Lưu bản sao mới (.xlsx).",
-            Toast.LENGTH_LONG,
-          ).show()
-          launchSaveAsPicker()
-        } else {
-          exitAfterSave = false
-          Toast.makeText(
-            context,
-            "Không thể ghi đè tệp gốc: ${err.localizedMessage ?: "Lỗi"}",
-            Toast.LENGTH_LONG,
-          ).show()
-        }
+        exitAfterSave = false
+        Toast.makeText(
+          context,
+          "Không thể lưu tệp ${activeFileName}: ${err.localizedMessage ?: "Lỗi"}",
+          Toast.LENGTH_LONG,
+        ).show()
       }
     }
   }
@@ -525,7 +536,6 @@ fun XlsxPcViewerScreen(
     showUnsavedExitDialog = true
   }
 
-  // Active cell style for Edit Toolbar state
   val activeCell = activeSheet.cellsByRow[selectionRange.startRow]?.get(selectionRange.startCol)
   val activeStyle = workingWorkbook.styles.getOrNull(activeCell?.styleIndex ?: 0) ?: XlsxCellStyle()
   val isMergedInSelection = remember(activeSheet.merges, selectionRange) {
@@ -545,6 +555,7 @@ fun XlsxPcViewerScreen(
 
   val formulaBarDisplay = if (selectedFormula.isNotBlank()) selectedFormula else selectedDisplay
   val zoomPercent = (currentZoom * 100f).roundToInt().coerceIn(50, 250)
+  val isFormulaPickActive = isEditMode && formulaBarDraft.startsWith("=")
 
   fun applyStepZoom(delta: Float) {
     val next = ((currentZoom + delta) * 20f).roundToInt() / 20f
@@ -615,7 +626,6 @@ fun XlsxPcViewerScreen(
         },
         actions = {
           if (isEditMode) {
-            // Undo / Redo (>= 30 steps)
             IconButton(
               onClick = { performUndo() },
               enabled = undoStack.isNotEmpty(),
@@ -638,26 +648,34 @@ fun XlsxPcViewerScreen(
                 tint = if (redoStack.isNotEmpty()) Color.White else Color.White.copy(alpha = 0.35f),
               )
             }
-            // Save menu (.xlsx / Session)
+            // Direct Save (exact original filename, no rename prompt, no _edited)
             IconButton(
-              onClick = { showSaveOptionsDialog = true },
+              onClick = { performDirectSave(exitAfter = false) },
               enabled = !isSavingXlsx,
-              modifier = Modifier.minimumInteractiveComponentSize().testTag("xlsx_edit_save_btn"),
+              modifier = Modifier.size(40.dp).testTag("xlsx_edit_save_btn"),
             ) {
-              Icon(Icons.Rounded.Save, contentDescription = "Lưu bảng tính .xlsx")
+              Icon(Icons.Rounded.Save, contentDescription = "Lưu đè giữ nguyên tên gốc")
             }
-            // Switch smoothly back to Read-Only preview (preserves scroll & unsaved edits)
+            // Dedicated Save As (choose folder & new filename)
+            IconButton(
+              onClick = { launchSaveAsPicker() },
+              enabled = !isSavingXlsx,
+              modifier = Modifier.size(40.dp).testTag("xlsx_edit_save_as_btn"),
+            ) {
+              Icon(Icons.Rounded.SaveAs, contentDescription = "Lưu thành tệp mới (Save As)")
+            }
+            // Switch smoothly back to Read-Only preview
             IconButton(
               onClick = {
                 isEditMode = false
                 rangeSelectMode = false
+                formatPainterStyle = null
               },
               modifier = Modifier.size(40.dp).testTag("xlsx_pc_view_only_btn"),
             ) {
               Icon(Icons.Rounded.Visibility, contentDescription = "Chế độ chỉ đọc")
             }
           } else {
-            // Search in active sheet
             IconButton(
               onClick = {
                 showSearchBar = !showSearchBar
@@ -676,7 +694,7 @@ fun XlsxPcViewerScreen(
               )
             }
 
-            if (isDriveLinked && onRefreshFromDrive != null) {
+            if (isInitialDriveSource && onRefreshFromDrive != null) {
               IconButton(
                 onClick = { if (!isRefreshingFromDrive) onRefreshFromDrive() },
                 enabled = !isRefreshingFromDrive,
@@ -709,7 +727,6 @@ fun XlsxPcViewerScreen(
               )
             }
 
-            // Pencil Edit button in TopAppBar (smoothly toggles Edit Mode without reload!)
             IconButton(
               onClick = { isEditMode = true },
               modifier = Modifier.minimumInteractiveComponentSize().testTag("xlsx_pc_edit_mode_btn"),
@@ -841,15 +858,55 @@ fun XlsxPcViewerScreen(
         }
       }
 
-      // 2. PC Excel Formatting & Structure Toolbar (visible only in Edit Mode)
+      // 2. Full 5-Tab PC Excel Ribbon Toolbar (Edit Mode)
       AnimatedVisibility(visible = isEditMode) {
         Column {
-          XlsxPcEditToolbar(
+          XlsxRibbonToolbar(
             activeStyle = activeStyle,
             selectionRange = selectionRange,
             rangeSelectMode = rangeSelectMode,
             isMergedInSelection = isMergedInSelection,
+            hasClipboard = clipboardData != null,
+            isFormatPainterActive = formatPainterStyle != null,
             hasFrozenPanes = activeSheet.frozenRows > 0 || activeSheet.frozenCols > 0,
+            hasAutoFilter = activeSheet.autoFilterRow != null,
+            hasActiveColumnFilters = activeSheet.activeColumnFilters.isNotEmpty(),
+            showGridlines = showGridlines,
+            showHeadings = showHeadings,
+            showFormulas = showFormulas,
+            canUndo = undoStack.isNotEmpty(),
+            canRedo = redoStack.isNotEmpty(),
+            zoomPercent = zoomPercent,
+            onCut = {
+              clipboardData = XlsxEditEngine.copyRange(workingWorkbook, safeSheetIdx, selectionRange, isCut = true)
+              Toast.makeText(context, "Đã cắt vùng ${selectionRange.toRefLabel()}", Toast.LENGTH_SHORT).show()
+            },
+            onCopy = {
+              clipboardData = XlsxEditEngine.copyRange(workingWorkbook, safeSheetIdx, selectionRange, isCut = false)
+              Toast.makeText(context, "Đã sao chép vùng ${selectionRange.toRefLabel()}", Toast.LENGTH_SHORT).show()
+            },
+            onPaste = {
+              val clip = clipboardData ?: return@XlsxRibbonToolbar
+              applyWorkbookMutation {
+                XlsxEditEngine.pasteRange(it, safeSheetIdx, selectionRange.minRow, selectionRange.minCol, clip, valuesOnly = false)
+              }
+              if (clip.isCut) clipboardData = null
+            },
+            onPasteValues = {
+              val clip = clipboardData ?: return@XlsxRibbonToolbar
+              applyWorkbookMutation {
+                XlsxEditEngine.pasteRange(it, safeSheetIdx, selectionRange.minRow, selectionRange.minCol, clip, valuesOnly = true)
+              }
+              if (clip.isCut) clipboardData = null
+            },
+            onToggleFormatPainter = {
+              if (formatPainterStyle != null) {
+                formatPainterStyle = null
+              } else {
+                formatPainterStyle = activeStyle
+                Toast.makeText(context, "Chạm ô hoặc vùng cần sao chép định dạng", Toast.LENGTH_SHORT).show()
+              }
+            },
             onToggleRangeSelectMode = {
               rangeSelectMode = !rangeSelectMode
               Toast.makeText(
@@ -858,26 +915,37 @@ fun XlsxPcViewerScreen(
                 Toast.LENGTH_SHORT,
               ).show()
             },
-            onToggleBold = {
-              val nextBold = !activeStyle.isBold
-              applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(isBold = nextBold) } }
-            },
-            onToggleItalic = {
-              val nextItalic = !activeStyle.isItalic
-              applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(isItalic = nextItalic) } }
-            },
-            onToggleUnderline = {
-              val nextUnderline = !activeStyle.isUnderline
-              applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(isUnderline = nextUnderline) } }
+            onSetFontFamily = { family ->
+              applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(fontFamily = family) } }
             },
             onSetFontSize = { pt ->
               applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(fontSizePt = pt) } }
             },
+            onToggleBold = {
+              val next = !activeStyle.isBold
+              applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(isBold = next) } }
+            },
+            onToggleItalic = {
+              val next = !activeStyle.isItalic
+              applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(isItalic = next) } }
+            },
+            onToggleUnderline = {
+              val next = !activeStyle.isUnderline
+              applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(isUnderline = next) } }
+            },
+            onToggleStrikethrough = {
+              val next = !activeStyle.isStrike
+              applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(isStrike = next) } }
+            },
             onSetTextColor = { hex ->
-              applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(textColorHex = hex) } }
+              val resolved = hex ?: "#0F172A"
+              applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(textColorHex = resolved) } }
             },
             onSetFillColor = { hex ->
               applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(fillColorHex = hex) } }
+            },
+            onApplyBorderPreset = { preset, colorHex ->
+              applyWorkbookMutation { XlsxEditEngine.applyBordersToRange(it, safeSheetIdx, selectionRange, preset, colorHex) }
             },
             onSetHorizontalAlign = { align ->
               applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(horizontalAlign = align) } }
@@ -889,9 +957,6 @@ fun XlsxPcViewerScreen(
               val nextWrap = !activeStyle.wrapText
               applyWorkbookMutation { XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s -> s.copy(wrapText = nextWrap) } }
             },
-            onApplyBorderPreset = { preset ->
-              applyWorkbookMutation { XlsxEditEngine.applyBordersToRange(it, safeSheetIdx, selectionRange, preset) }
-            },
             onToggleMerge = {
               if (selectionRange.isSingleCell && !isMergedInSelection) {
                 Toast.makeText(context, "Hãy chọn ít nhất 2 ô để gộp ô (dùng nút Chọn vùng hoặc nhấn giữ ô)", Toast.LENGTH_SHORT).show()
@@ -899,12 +964,21 @@ fun XlsxPcViewerScreen(
                 applyWorkbookMutation { XlsxEditEngine.toggleMergeRange(it, safeSheetIdx, selectionRange) }
               }
             },
+            onAdjustIndent = { delta ->
+              applyWorkbookMutation { XlsxEditEngine.adjustIndent(it, safeSheetIdx, selectionRange, delta) }
+            },
             onApplyNumberFormat = { preset ->
               applyWorkbookMutation {
                 XlsxEditEngine.applyStyleToRange(it, safeSheetIdx, selectionRange) { s ->
                   s.copy(numFmtId = preset.numFmtId, formatCode = preset.formatCode)
                 }
               }
+            },
+            onAdjustDecimals = { delta ->
+              applyWorkbookMutation { XlsxEditEngine.adjustDecimalPlaces(it, safeSheetIdx, selectionRange, delta) }
+            },
+            onClearRange = { mode ->
+              applyWorkbookMutation { XlsxEditEngine.clearRange(it, safeSheetIdx, selectionRange, mode) }
             },
             onInsertRowAbove = {
               applyWorkbookMutation { XlsxEditEngine.insertRow(it, safeSheetIdx, selectionRange.minRow) }
@@ -924,7 +998,106 @@ fun XlsxPcViewerScreen(
             onDeleteCol = {
               applyWorkbookMutation { XlsxEditEngine.deleteCol(it, safeSheetIdx, selectionRange.minCol) }
             },
+            onHideRows = {
+              applyWorkbookMutation { XlsxEditEngine.hideRows(it, safeSheetIdx, selectionRange) }
+            },
+            onUnhideAllRows = {
+              applyWorkbookMutation { XlsxEditEngine.unhideAllRows(it, safeSheetIdx) }
+            },
+            onHideCols = {
+              applyWorkbookMutation { XlsxEditEngine.hideCols(it, safeSheetIdx, selectionRange) }
+            },
+            onUnhideAllCols = {
+              applyWorkbookMutation { XlsxEditEngine.unhideAllCols(it, safeSheetIdx) }
+            },
             onOpenResizeDialog = { showResizeDialog = true },
+            onAddSheet = {
+              pushUndoSnapshot()
+              val (updatedWb, newIdx) = XlsxEditEngine.addSheet(workingWorkbook)
+              workingWorkbook = updatedWb
+              modifiedSheetIndices = modifiedSheetIndices + newIdx
+              hasUnsavedChanges = true
+              editRevision += 1
+              activeSheetIdx = newIdx
+            },
+            onOpenSheetMenu = { showSheetTabMenuDialog = true },
+            onAutoSum = { funcName ->
+              val formula = XlsxEditEngine.buildAutoSumFormula(
+                sheet = activeSheet,
+                row = selectionRange.startRow,
+                col = selectionRange.startCol,
+                funcName = funcName,
+              )
+              if (formula.endsWith("()")) {
+                formulaBarDraft = formula
+                Toast.makeText(context, "Chạm ô hoặc vùng cần tính $funcName rồi bấm ✓", Toast.LENGTH_SHORT).show()
+              } else {
+                formulaBarDraft = formula
+                commitCellEdit(selectionRange.startRow, selectionRange.startCol, formula)
+              }
+            },
+            onOpenFunctionPicker = { showFunctionPicker = true },
+            onFillDown = {
+              if (selectionRange.maxRow <= selectionRange.minRow) {
+                Toast.makeText(context, "Chọn vùng nhiều dòng trước khi Điền xuống", Toast.LENGTH_SHORT).show()
+              } else {
+                applyWorkbookMutation { XlsxEditEngine.fillDown(it, safeSheetIdx, selectionRange) }
+              }
+            },
+            onFillRight = {
+              if (selectionRange.maxCol <= selectionRange.minCol) {
+                Toast.makeText(context, "Chọn vùng nhiều cột trước khi Điền sang phải", Toast.LENGTH_SHORT).show()
+              } else {
+                applyWorkbookMutation { XlsxEditEngine.fillRight(it, safeSheetIdx, selectionRange) }
+              }
+            },
+            onToggleShowFormulas = { showFormulas = !showFormulas },
+            onSortAscending = {
+              applyWorkbookMutation {
+                XlsxDataOps.sortByColumn(it, safeSheetIdx, selectionRange.startCol, ascending = true)
+              }
+            },
+            onSortDescending = {
+              applyWorkbookMutation {
+                XlsxDataOps.sortByColumn(it, safeSheetIdx, selectionRange.startCol, ascending = false)
+              }
+            },
+            onToggleAutoFilter = {
+              applyWorkbookMutation {
+                XlsxDataOps.toggleAutoFilter(it, safeSheetIdx, headerRow = selectionRange.minRow)
+              }
+            },
+            onClearAllFilters = {
+              applyWorkbookMutation { XlsxDataOps.clearAllFilters(it, safeSheetIdx) }
+            },
+            onRemoveDuplicates = {
+              val (updatedWb, removedCount) = XlsxDataOps.removeDuplicates(workingWorkbook, safeSheetIdx, selectionRange)
+              if (removedCount <= 0) {
+                Toast.makeText(context, "Không phát hiện dòng trùng lặp", Toast.LENGTH_SHORT).show()
+              } else {
+                pushUndoSnapshot()
+                workingWorkbook = updatedWb
+                modifiedSheetIndices = modifiedSheetIndices + safeSheetIdx
+                hasUnsavedChanges = true
+                editRevision += 1
+                Toast.makeText(context, "Đã xóa $removedCount dòng trùng lặp", Toast.LENGTH_SHORT).show()
+              }
+            },
+            onOpenFindReplace = {
+              findReplaceMatches = if (searchQuery.isNotEmpty()) {
+                XlsxDataOps.findMatches(activeSheet, searchQuery, matchCase = false)
+              } else emptyList()
+              findReplaceMatchIdx = 0
+              showFindReplaceDialog = true
+            },
+            onFreezeTopRow = {
+              applyWorkbookMutation { XlsxEditEngine.setFreezePanes(it, safeSheetIdx, 1, 0) }
+              Toast.makeText(context, "Đã cố định dòng đầu tiên", Toast.LENGTH_SHORT).show()
+            },
+            onFreezeFirstCol = {
+              applyWorkbookMutation { XlsxEditEngine.setFreezePanes(it, safeSheetIdx, 0, 1) }
+              Toast.makeText(context, "Đã cố định cột đầu tiên", Toast.LENGTH_SHORT).show()
+            },
             onFreezeAtSelection = {
               val freezeR = selectionRange.startRow.coerceAtLeast(1)
               val freezeC = selectionRange.startCol
@@ -935,15 +1108,31 @@ fun XlsxPcViewerScreen(
               applyWorkbookMutation { XlsxEditEngine.setFreezePanes(it, safeSheetIdx, 0, 0) }
               Toast.makeText(context, "Đã bỏ cố định hàng/cột", Toast.LENGTH_SHORT).show()
             },
-            onClearRange = {
-              applyWorkbookMutation { XlsxEditEngine.clearRangeContents(it, safeSheetIdx, selectionRange) }
+            onToggleGridlines = { showGridlines = !showGridlines },
+            onToggleHeadings = { showHeadings = !showHeadings },
+            onAutoFitAllCols = {
+              applyWorkbookMutation { XlsxEditEngine.autoFitAllColumns(it, safeSheetIdx) }
             },
+            onAutoFitAllRows = {
+              applyWorkbookMutation { XlsxEditEngine.autoFitAllRows(it, safeSheetIdx) }
+            },
+            onZoomOut = { applyStepZoom(-0.20f) },
+            onZoomReset = {
+              targetZoomScale = 1f
+              resetZoomSignal += 1
+            },
+            onZoomIn = { applyStepZoom(0.20f) },
+            onUndo = { performUndo() },
+            onRedo = { performRedo() },
+            onSaveDirect = { performDirectSave(exitAfter = false) },
+            onSaveAs = { launchSaveAsPicker() },
+            onOpenExportPdf = { showExportPdfDialog = true },
           )
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
       }
 
-      // 3. PC Excel Formula Bar (fx) — Read-Only or Editable depending on isEditMode
+      // 3. PC Excel Formula Bar (fx)
       Surface(
         color = MaterialTheme.colorScheme.surfaceContainerLow,
         modifier = Modifier.fillMaxWidth(),
@@ -955,7 +1144,6 @@ fun XlsxPcViewerScreen(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-          // Active cell / range coordinate box (e.g. C12 or B2:D6)
           Surface(
             shape = RoundedCornerShape(6.dp),
             color = MaterialTheme.colorScheme.surface,
@@ -976,7 +1164,6 @@ fun XlsxPcViewerScreen(
             }
           }
 
-          // fx button (opens function picker in Edit Mode)
           Surface(
             shape = RoundedCornerShape(6.dp),
             color = if (isEditMode) ExcelPcGreen.copy(alpha = 0.12f) else Color.Transparent,
@@ -1003,11 +1190,13 @@ fun XlsxPcViewerScreen(
           VerticalDivider(modifier = Modifier.height(22.dp), color = MaterialTheme.colorScheme.outlineVariant)
 
           if (isEditMode) {
-            // Editable Formula / Cell Input Bar
             Surface(
               shape = RoundedCornerShape(6.dp),
               color = MaterialTheme.colorScheme.surface,
-              border = BorderStroke(1.dp, ExcelPcGreen.copy(alpha = 0.65f)),
+              border = BorderStroke(
+                1.dp,
+                if (isFormulaPickActive) Color(0xFFD97706) else ExcelPcGreen.copy(alpha = 0.65f),
+              ),
               modifier = Modifier.weight(1f).height(34.dp),
             ) {
               Box(
@@ -1027,7 +1216,10 @@ fun XlsxPcViewerScreen(
                 }
                 BasicTextField(
                   value = formulaBarDraft,
-                  onValueChange = { formulaBarDraft = it },
+                  onValueChange = {
+                    formulaBarDraft = it
+                    lastPickedFormulaRef = null
+                  },
                   singleLine = true,
                   textStyle = TextStyle(
                     color = MaterialTheme.colorScheme.onSurface,
@@ -1048,7 +1240,6 @@ fun XlsxPcViewerScreen(
               }
             }
 
-            // Commit checkmark
             IconButton(
               onClick = {
                 commitCellEdit(selectionRange.startRow, selectionRange.startCol, formulaBarDraft)
@@ -1063,7 +1254,6 @@ fun XlsxPcViewerScreen(
               )
             }
           } else {
-            // Read-Only Formula Display + Copy Button
             Surface(
               shape = RoundedCornerShape(6.dp),
               color = MaterialTheme.colorScheme.surface,
@@ -1131,7 +1321,7 @@ fun XlsxPcViewerScreen(
 
       HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-      // 4. Main 100% Offline PC-Layout Spreadsheet Stage + Floating Pencil FAB in Read-Only mode
+      // 4. Main 100% Offline PC-Layout Spreadsheet Stage + Floating Pencil FAB
       Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
         XlsxPcWebViewStage(
           workbook = workingWorkbook,
@@ -1145,21 +1335,60 @@ fun XlsxPcViewerScreen(
           zoomCommandSignal = zoomCommandSignal,
           resetZoomSignal = resetZoomSignal,
           isEditMode = isEditMode,
+          showGridlines = showGridlines,
+          showHeadings = showHeadings,
+          showFormulas = showFormulas,
+          formulaPickMode = isFormulaPickActive,
           selectionRange = selectionRange,
           rangeSelectMode = rangeSelectMode,
           initialScrollX = lastScrollX,
           initialScrollY = lastScrollY,
           modifier = Modifier.fillMaxSize(),
           onCellSelected = { addr, formula, display ->
-            selectedAddress = addr
-            selectedFormula = formula
-            selectedDisplay = display
+            if (!isFormulaPickActive) {
+              selectedAddress = addr
+              selectedFormula = formula
+              selectedDisplay = display
+            }
           },
           onRangeSelected = { rng ->
-            selectionRange = rng
+            if (isFormulaPickActive) {
+              insertPickedFormulaRef(rng.toRefLabel())
+            } else {
+              val painter = formatPainterStyle
+              if (painter != null) {
+                formatPainterStyle = null
+                selectionRange = rng
+                applyWorkbookMutation { XlsxEditEngine.applyFormatPainter(it, safeSheetIdx, rng, painter) }
+                Toast.makeText(context, "Đã chép định dạng tới ${rng.toRefLabel()}", Toast.LENGTH_SHORT).show()
+              } else {
+                selectionRange = rng
+              }
+            }
           },
           onCellEdited = { r, c, value ->
             commitCellEdit(r, c, value)
+          },
+          onFormulaRefPicked = { ref ->
+            insertPickedFormulaRef(ref)
+          },
+          onColumnResized = { col, widthPx ->
+            applyWorkbookMutation { XlsxEditEngine.resizeColumn(it, safeSheetIdx, col, widthPx) }
+          },
+          onRowResized = { row, heightPx ->
+            applyWorkbookMutation { XlsxEditEngine.resizeRow(it, safeSheetIdx, row, heightPx) }
+          },
+          onColumnAutoFit = { col ->
+            applyWorkbookMutation { XlsxEditEngine.autoFitColumn(it, safeSheetIdx, col) }
+          },
+          onAutoFilterClick = { col ->
+            autoFilterColDialog = col
+          },
+          onExpandRows = {
+            applyWorkbookMutation { XlsxEditEngine.expandRows(it, safeSheetIdx, 50) }
+          },
+          onExpandCols = {
+            applyWorkbookMutation { XlsxEditEngine.expandCols(it, safeSheetIdx, 10) }
           },
           onScrollChanged = { sx, sy ->
             lastScrollX = sx
@@ -1177,7 +1406,6 @@ fun XlsxPcViewerScreen(
           },
         )
 
-        // Floating Pencil FAB in Read-Only mode for 1-tap transition to PC Edit Mode (matching Word)
         if (!isEditMode) {
           FloatingActionButton(
             onClick = { isEditMode = true },
@@ -1198,7 +1426,7 @@ fun XlsxPcViewerScreen(
 
       HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-      // 5. Bottom PC Excel Sheet Tabs Bar (+ Add Sheet & Rename in Edit Mode) + Zoom Controls
+      // 5. Bottom PC Excel Sheet Tabs Bar + Zoom Controls
       Surface(
         color = MaterialTheme.colorScheme.surfaceContainer,
         modifier = Modifier
@@ -1212,7 +1440,6 @@ fun XlsxPcViewerScreen(
           verticalAlignment = Alignment.CenterVertically,
           horizontalArrangement = Arrangement.spacedBy(6.dp),
         ) {
-          // Add Sheet (+) in Edit Mode
           if (isEditMode) {
             Surface(
               shape = RoundedCornerShape(8.dp),
@@ -1221,10 +1448,8 @@ fun XlsxPcViewerScreen(
               modifier = Modifier
                 .size(34.dp)
                 .clickable {
+                  pushUndoSnapshot()
                   val (updatedWb, newIdx) = XlsxEditEngine.addSheet(workingWorkbook)
-                  if (undoStack.size >= MAX_UNDO_STEPS) undoStack.removeAt(0)
-                  undoStack.add(WorkbookUndoEntry(workingWorkbook, modifiedSheetIndices, safeSheetIdx))
-                  redoStack.clear()
                   workingWorkbook = updatedWb
                   modifiedSheetIndices = modifiedSheetIndices + newIdx
                   hasUnsavedChanges = true
@@ -1252,29 +1477,47 @@ fun XlsxPcViewerScreen(
             itemsIndexed(workingWorkbook.sheets, key = { idx, s -> "${idx}_${s.name}" }) { idx, sheet ->
               val selected = idx == safeSheetIdx
               val isSheetMod = idx in modifiedSheetIndices
+              val tabTint = remember(sheet.tabColorHex, selected) {
+                val parsed = sheet.tabColorHex?.let {
+                  runCatching { Color(AndroidColor.parseColor(it)) }.getOrNull()
+                }
+                parsed ?: if (selected) ExcelPcGreen else Color.Transparent
+              }
               Surface(
                 shape = RoundedCornerShape(topStart = 4.dp, topEnd = 4.dp, bottomStart = 8.dp, bottomEnd = 8.dp),
                 color = if (selected) MaterialTheme.colorScheme.surface else Color.Transparent,
-                border = if (selected) BorderStroke(1.dp, ExcelPcGreen) else BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f)),
+                border = if (selected) {
+                  BorderStroke(1.dp, if (sheet.tabColorHex != null) tabTint else ExcelPcGreen)
+                } else {
+                  BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.5f))
+                },
                 modifier = Modifier
-                  .clickable {
-                    if (selected && isEditMode) {
-                      showRenameSheetDialog = true
-                    } else if (!selected) {
-                      if (hasUnsavedChanges) {
-                        scope.launch { persistWorkSessionNow(showToast = false) }
+                  .combinedClickable(
+                    onClick = {
+                      if (selected && isEditMode) {
+                        showSheetTabMenuDialog = true
+                      } else if (!selected) {
+                        if (hasUnsavedChanges) {
+                          scope.launch { persistWorkSessionNow(showToast = false) }
+                        }
+                        activeSheetIdx = idx
                       }
-                      activeSheetIdx = idx
-                    }
-                  }
+                    },
+                    onLongClick = {
+                      if (isEditMode) {
+                        activeSheetIdx = idx
+                        showSheetTabMenuDialog = true
+                      }
+                    },
+                  )
                   .testTag("xlsx_pc_sheet_tab_$idx"),
               ) {
                 Column(horizontalAlignment = Alignment.CenterHorizontally) {
                   Box(
                     modifier = Modifier
                       .fillMaxWidth()
-                      .height(if (selected) 3.dp else 0.dp)
-                      .background(ExcelPcGreen),
+                      .height(if (selected || sheet.tabColorHex != null) 3.dp else 0.dp)
+                      .background(tabTint),
                   )
                   Row(
                     verticalAlignment = Alignment.CenterVertically,
@@ -1294,7 +1537,6 @@ fun XlsxPcViewerScreen(
             }
           }
 
-          // Compact - / 100% / + zoom controls (50% .. 250%)
           Surface(
             shape = RoundedCornerShape(10.dp),
             color = MaterialTheme.colorScheme.surface,
@@ -1348,13 +1590,17 @@ fun XlsxPcViewerScreen(
 
   // ---- Dialogs ----
   if (showFunctionPicker) {
-    XlsxFormulaFunctionPickerDialog(
+    XlsxCategorizedFormulaDialog(
       selectionRange = selectionRange,
       onDismiss = { showFunctionPicker = false },
-      onInsertFormula = { formula ->
+      onInsertFormula = { formula, commitDirectly ->
         showFunctionPicker = false
         formulaBarDraft = formula
-        commitCellEdit(selectionRange.startRow, selectionRange.startCol, formula)
+        if (commitDirectly) {
+          commitCellEdit(selectionRange.startRow, selectionRange.startCol, formula)
+        } else {
+          Toast.makeText(context, "Chỉnh tham số hoặc chạm ô để điền tham chiếu rồi bấm ✓", Toast.LENGTH_SHORT).show()
+        }
       },
     )
   }
@@ -1378,6 +1624,52 @@ fun XlsxPcViewerScreen(
     )
   }
 
+  if (showSheetTabMenuDialog) {
+    XlsxSheetTabMenuDialog(
+      sheetName = activeSheet.name,
+      currentTabColorHex = activeSheet.tabColorHex,
+      canDelete = workingWorkbook.sheets.size > 1,
+      onRename = {
+        showSheetTabMenuDialog = false
+        showRenameSheetDialog = true
+      },
+      onDuplicate = {
+        showSheetTabMenuDialog = false
+        pushUndoSnapshot()
+        val (dupWb, dupIdx) = XlsxEditEngine.duplicateSheet(workingWorkbook, safeSheetIdx)
+        val shiftedMods = modifiedSheetIndices.map { if (it >= dupIdx) it + 1 else it }.toSet() + dupIdx
+        workingWorkbook = dupWb
+        modifiedSheetIndices = shiftedMods
+        hasUnsavedChanges = true
+        editRevision += 1
+        activeSheetIdx = dupIdx
+      },
+      onSelectTabColor = { hex ->
+        showSheetTabMenuDialog = false
+        applyWorkbookMutation { XlsxEditEngine.setSheetTabColor(it, safeSheetIdx, hex) }
+      },
+      onDelete = {
+        showSheetTabMenuDialog = false
+        if (workingWorkbook.sheets.size <= 1) return@XlsxSheetTabMenuDialog
+        pushUndoSnapshot()
+        val (delWb, nextIdx) = XlsxEditEngine.deleteSheet(workingWorkbook, safeSheetIdx)
+        val shiftedMods = modifiedSheetIndices.mapNotNull {
+          when {
+            it == safeSheetIdx -> null
+            it > safeSheetIdx -> it - 1
+            else -> it
+          }
+        }.toSet()
+        workingWorkbook = delWb
+        modifiedSheetIndices = shiftedMods
+        hasUnsavedChanges = true
+        editRevision += 1
+        activeSheetIdx = nextIdx
+      },
+      onDismiss = { showSheetTabMenuDialog = false },
+    )
+  }
+
   if (showRenameSheetDialog) {
     XlsxRenameSheetDialog(
       currentName = activeSheet.name,
@@ -1389,47 +1681,113 @@ fun XlsxPcViewerScreen(
     )
   }
 
-  if (showSaveOptionsDialog) {
-    XlsxSaveOptionsDialog(
-      fileName = docTitle,
-      isDriveSource = isDriveLinked,
-      canOverwriteLocal = canOverwriteLocal,
-      onDismiss = {
-        showSaveOptionsDialog = false
-        exitAfterSave = false
+  autoFilterColDialog?.let { filterCol ->
+    val distinctValues = remember(activeSheet, filterCol) {
+      XlsxDataOps.getDistinctColumnValues(activeSheet, filterCol)
+    }
+    XlsxAutoFilterDialog(
+      colLabel = XlsxPcParser.colIndexToLetters(filterCol),
+      distinctValues = distinctValues,
+      currentAllowed = activeSheet.activeColumnFilters[filterCol],
+      onDismiss = { autoFilterColDialog = null },
+      onApply = { allowed, cond, condInput ->
+        autoFilterColDialog = null
+        applyWorkbookMutation {
+          XlsxDataOps.applyColumnFilter(it, safeSheetIdx, filterCol, allowed, cond, condInput)
+        }
       },
-      onSaveAsNewXlsx = {
-        showSaveOptionsDialog = false
-        launchSaveAsPicker()
-      },
-      onOverwriteOriginalLocal = {
-        showSaveOptionsDialog = false
-        showOverwriteConfirmDialog = true
-      },
-      onSaveWorkSessionOnly = {
-        showSaveOptionsDialog = false
-        scope.launch {
-          persistWorkSessionNow(showToast = true)
-          if (exitAfterSave) {
-            exitAfterSave = false
-            onBack()
-          }
+      onClearColumnFilter = {
+        autoFilterColDialog = null
+        applyWorkbookMutation {
+          XlsxDataOps.applyColumnFilter(it, safeSheetIdx, filterCol, allowedValues = null)
         }
       },
     )
   }
 
-  if (showOverwriteConfirmDialog) {
-    XlsxOverwriteConfirmDialog(
-      fileName = docTitle,
-      onDismiss = {
-        showOverwriteConfirmDialog = false
-        exitAfterSave = false
+  if (showFindReplaceDialog) {
+    XlsxFindReplaceDialog(
+      initialQuery = searchQuery,
+      matches = findReplaceMatches,
+      currentMatchIdx = findReplaceMatchIdx,
+      onQueryChanged = { q, matchCase ->
+        searchQuery = q
+        findReplaceMatches = XlsxDataOps.findMatches(activeSheet, q, matchCase)
+        findReplaceMatchIdx = 0
       },
-      onConfirmOverwrite = {
-        showOverwriteConfirmDialog = false
-        performOverwriteOriginalLocal()
+      onJumpToMatch = { idx ->
+        findReplaceMatchIdx = idx
+        findReplaceMatches.getOrNull(idx)?.let { m ->
+          selectionRange = XlsxRange(m.row, m.col, m.row, m.col)
+        }
       },
+      onReplaceOne = { findQ, repl, matchCase ->
+        val m = findReplaceMatches.getOrNull(findReplaceMatchIdx) ?: return@XlsxFindReplaceDialog
+        pushUndoSnapshot()
+        val updated = XlsxDataOps.replaceOne(workingWorkbook, safeSheetIdx, m.row, m.col, findQ, repl, matchCase)
+        workingWorkbook = updated
+        modifiedSheetIndices = modifiedSheetIndices + safeSheetIdx
+        hasUnsavedChanges = true
+        editRevision += 1
+        findReplaceMatches = XlsxDataOps.findMatches(updated.sheets[safeSheetIdx], findQ, matchCase)
+        findReplaceMatchIdx = findReplaceMatchIdx.coerceAtMost((findReplaceMatches.size - 1).coerceAtLeast(0))
+      },
+      onReplaceAll = { findQ, repl, matchCase ->
+        val (updated, count) = XlsxDataOps.replaceAll(workingWorkbook, safeSheetIdx, findQ, repl, matchCase)
+        if (count > 0) {
+          pushUndoSnapshot()
+          workingWorkbook = updated
+          modifiedSheetIndices = modifiedSheetIndices + safeSheetIdx
+          hasUnsavedChanges = true
+          editRevision += 1
+          findReplaceMatches = emptyList()
+          findReplaceMatchIdx = 0
+          Toast.makeText(context, "Đã thay thế $count vị trí", Toast.LENGTH_SHORT).show()
+        }
+      },
+      onDismiss = { showFindReplaceDialog = false },
+    )
+  }
+
+  if (showExportPdfDialog) {
+    XlsxExportPdfDialog(
+      sheetName = activeSheet.name,
+      onExportSharePdf = { landscape ->
+        showExportPdfDialog = false
+        scope.launch {
+          val pdfRes = withContext(Dispatchers.IO) {
+            XlsxPdfExporter.exportSheetToPdfFile(
+              context = context,
+              workbook = workingWorkbook,
+              sheetIndex = safeSheetIdx,
+              landscape = landscape,
+              showGridlines = showGridlines,
+              baseFileName = activeFileName,
+            )
+          }
+          pdfRes.onSuccess { pdfFile ->
+            XlsxPdfExporter.sharePdfFile(context, pdfFile)
+          }.onFailure { err ->
+            Toast.makeText(
+              context,
+              "Không thể xuất PDF: ${err.localizedMessage ?: "Lỗi"}",
+              Toast.LENGTH_LONG,
+            ).show()
+          }
+        }
+      },
+      onPrintPdf = { landscape ->
+        showExportPdfDialog = false
+        XlsxPdfExporter.printSheet(
+          context = context,
+          workbook = workingWorkbook,
+          sheetIndex = safeSheetIdx,
+          landscape = landscape,
+          showGridlines = showGridlines,
+          jobName = "${activeFileName.removeSuffix(".xlsx")} - ${activeSheet.name}",
+        )
+      },
+      onDismiss = { showExportPdfDialog = false },
     )
   }
 
@@ -1440,7 +1798,7 @@ fun XlsxPcViewerScreen(
       onSaveToXlsx = {
         showUnsavedExitDialog = false
         exitAfterSave = true
-        showSaveOptionsDialog = true
+        performDirectSave(exitAfter = true)
       },
       onSaveSessionAndExit = {
         showUnsavedExitDialog = false

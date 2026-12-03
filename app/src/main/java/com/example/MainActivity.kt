@@ -35,6 +35,7 @@ import com.example.data.model.DocumentType
 import com.example.data.model.OfficeDocument
 import com.example.data.util.ExternalAppResolver
 import com.example.data.util.ExternalAppSuggestion
+import com.example.data.util.LegacyTrialCleanup
 import com.example.ui.EduOfficeViewModel
 import com.example.ui.NavigationEvent
 import com.example.ui.components.AccountManagementDialog
@@ -68,11 +69,16 @@ import java.io.File
 class MainActivity : ComponentActivity() {
   private val viewModel: EduOfficeViewModel by viewModels {
     val app = application as EduOfficeApplication
-    EduOfficeViewModel.Factory(app.repository, app.authManager, app.appUpdateRepository)
+    EduOfficeViewModel.Factory(
+      app.repository,
+      app.authManager,
+      app.appUpdateRepository,
+    )
   }
 
   override fun onCreate(savedInstanceState: Bundle?) {
     super.onCreate(savedInstanceState)
+    LegacyTrialCleanup.purgeLegacyTrialData(this)
     enableEdgeToEdge()
     viewModel.handleIncomingIntent(intent)
 

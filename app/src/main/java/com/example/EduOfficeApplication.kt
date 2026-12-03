@@ -12,6 +12,7 @@ import com.example.data.remote.GoogleSheetsApi
 import com.example.data.repository.AppUpdateRepository
 import com.example.data.repository.DocumentRepository
 import com.example.data.util.DocxPcParser
+import com.example.data.util.LegacyTrialCleanup
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -43,6 +44,7 @@ class EduOfficeApplication : Application() {
 
   override fun onCreate() {
     super.onCreate()
+    LegacyTrialCleanup.purgeLegacyTrialData(this)
     database = EduOfficeDatabase.getInstance(this)
     preferencesDataStore = UserPreferencesDataStore(this)
     driveApi = GoogleDriveApi.create()

@@ -35,6 +35,7 @@ data class XlsxCellStyle(
   val borderLeft: XlsxBorderEdge? = null,
   val numFmtId: Int = 0,
   val formatCode: String? = null,
+  val indentLevel: Int = 0,
 )
 
 data class XlsxCell(
@@ -75,6 +76,9 @@ data class XlsxWorksheet(
   val defaultColWidthPx: Int = 64,
   val defaultRowHeightPx: Int = 24,
   val xmlEntryPath: String? = null,
+  val tabColorHex: String? = null,
+  val autoFilterRow: Int? = null,
+  val activeColumnFilters: Map<Int, Set<String>> = emptyMap(),
 )
 
 data class XlsxWorkbookDocument(

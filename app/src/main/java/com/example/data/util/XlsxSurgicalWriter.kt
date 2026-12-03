@@ -103,7 +103,12 @@ object XlsxSurgicalWriter {
       }
     }
 
-    // Determine which existing worksheet paths are modified and which sheets are newly added
+    // Determine surviving, modified, deleted, and newly added worksheets
+    val survivingPaths = workbook.sheets.mapNotNull { it.xmlEntryPath }.toSet()
+    val deletedPaths = rawEntries.keys.filter { key ->
+      key.startsWith("xl/worksheets/sheet") && key.endsWith(".xml") && key !in survivingPaths
+    }.toSet()
+
     val modifiedPaths = HashMap<String, XlsxWorksheet>()
     val newSheets = mutableListOf<Pair<Int, XlsxWorksheet>>()
     var maxExistingSheetNum = rawEntries.keys.mapNotNull { key ->
@@ -114,9 +119,16 @@ object XlsxSurgicalWriter {
       val path = ws.xmlEntryPath
       if (path == null || !rawEntries.containsKey(path)) {
         newSheets.add(idx to ws)
-      } else if (idx in modifiedSheetIndices) {
-        modifiedPaths[path] = ws
+      } else if (idx in modifiedSheetIndices || deletedPaths.isNotEmpty()) {
+        if (idx in modifiedSheetIndices) {
+          modifiedPaths[path] = ws
+        }
       }
+    }
+
+    // Remove deleted worksheet XML entries cleanly
+    for (delPath in deletedPaths) {
+      rawEntries.remove(delPath)
     }
 
     val newSheetPathByIdx = HashMap<Int, String>()
@@ -125,7 +137,7 @@ object XlsxSurgicalWriter {
       newSheetPathByIdx[idx] = "xl/worksheets/sheet$maxExistingSheetNum.xml"
     }
 
-    val anyDataOrStructureModified = modifiedSheetIndices.isNotEmpty() || newSheets.isNotEmpty()
+    val anyDataOrStructureModified = modifiedSheetIndices.isNotEmpty() || newSheets.isNotEmpty() || deletedPaths.isNotEmpty()
     val appendedStyles = workbook.styles.drop(workbook.originalStyleCount.coerceIn(0, workbook.styles.size))
 
     // Patch xl/styles.xml if any new styles were appended
@@ -150,7 +162,7 @@ object XlsxSurgicalWriter {
       rawEntries[path] = patchedSheetXml.toByteArray(Charsets.UTF_8)
     }
 
-    // Add newly created sheets
+    // Add newly created / duplicated sheets
     val newSheetRegistrations = mutableListOf<NewSheetRegistration>()
     var nextRelIdNum = findMaxRelIdNum(rawEntries["xl/_rels/workbook.xml.rels"]) + 1
     var nextSheetIdNum = findMaxSheetIdNum(rawEntries["xl/workbook.xml"]) + 1
@@ -172,32 +184,45 @@ object XlsxSurgicalWriter {
       )
     }
 
-    // Patch xl/workbook.xml (sheet renames + newly added sheets)
+    // Parse original rId -> path mapping before modifying rels so deleted sheets are mapped accurately
+    val originalRelsXml = rawEntries["xl/_rels/workbook.xml.rels"]?.let { String(it, Charsets.UTF_8) }.orEmpty()
+    val rIdToPathMap = parseWorkbookRelTargetPaths(originalRelsXml)
+
+    // Patch xl/workbook.xml (sheet renames, deletions & newly added/duplicated sheets)
     rawEntries["xl/workbook.xml"]?.let { wbBytes ->
-      val patchedWb = patchWorkbookXml(String(wbBytes, Charsets.UTF_8), workbook.sheets, newSheetRegistrations)
+      val patchedWb = patchWorkbookXml(
+        xml = String(wbBytes, Charsets.UTF_8),
+        sheets = workbook.sheets,
+        newSheets = newSheetRegistrations,
+        deletedPaths = deletedPaths,
+        rIdToPathMap = rIdToPathMap,
+      )
       rawEntries["xl/workbook.xml"] = patchedWb.toByteArray(Charsets.UTF_8)
     }
 
-    // Remove xl/calcChain.xml when cells/formulas changed so PC Excel rebuilds calcChain cleanly
+    // Remove xl/calcChain.xml when cells/formulas/sheets changed so PC Excel rebuilds calcChain cleanly
     if (anyDataOrStructureModified) {
       rawEntries.remove("xl/calcChain.xml")
     }
 
-    // Patch xl/_rels/workbook.xml.rels (strip calcChain rel if removed + add new sheet rels)
-    rawEntries["xl/_rels/workbook.xml.rels"]?.let { relsBytes ->
+    // Patch xl/_rels/workbook.xml.rels (strip calcChain & deleted sheets + add new sheet rels)
+    if (originalRelsXml.isNotEmpty()) {
+      val deletedRIds = rIdToPathMap.filterValues { it in deletedPaths }.keys
       val patchedRels = patchWorkbookRelsXml(
-        xml = String(relsBytes, Charsets.UTF_8),
+        xml = originalRelsXml,
         removeCalcChain = anyDataOrStructureModified,
+        deletedRIds = deletedRIds,
         newSheets = newSheetRegistrations,
       )
       rawEntries["xl/_rels/workbook.xml.rels"] = patchedRels.toByteArray(Charsets.UTF_8)
     }
 
-    // Patch [Content_Types].xml (strip calcChain override if removed + add new sheet overrides)
+    // Patch [Content_Types].xml (strip calcChain & deleted sheets + add new sheet overrides)
     rawEntries["[Content_Types].xml"]?.let { ctBytes ->
       val patchedCt = patchContentTypesXml(
         xml = String(ctBytes, Charsets.UTF_8),
         removeCalcChain = anyDataOrStructureModified,
+        deletedPartNames = deletedPaths.map { "/$it" }.toSet(),
         newSheets = newSheetRegistrations,
       )
       rawEntries["[Content_Types].xml"] = patchedCt.toByteArray(Charsets.UTF_8)
@@ -244,6 +269,9 @@ object XlsxSurgicalWriter {
   internal fun patchWorksheetXml(originalXml: String, sheet: XlsxWorksheet): String {
     var xml = originalXml
 
+    // 0. Update <sheetPr><tabColor .../></sheetPr>
+    xml = patchSheetTabColor(xml, sheet.tabColorHex)
+
     // 1. Update Freeze Panes inside <sheetView>
     xml = patchSheetViewsFreezePane(xml, sheet.frozenRows, sheet.frozenCols)
 
@@ -267,8 +295,8 @@ object XlsxSurgicalWriter {
       xml
     }
 
-    // 3. Update <dimension ref="..."/> if present
-    val dimRef = "A1:${XlsxPcParser.colIndexToLetters((sheet.colCount - 1).coerceAtLeast(0))}${sheet.rowCount.coerceAtLeast(1)}"
+    // 3. Update compact <dimension ref="..."/> (populated extent, minimum A1)
+    val dimRef = computeSheetDimensionRef(sheet)
     val dimRegex = Regex("<dimension\\b[^>]*/>")
     if (dimRegex.containsMatchIn(xml)) {
       xml = dimRegex.replaceFirst(xml, """<dimension ref="$dimRef"/>""")
@@ -288,7 +316,28 @@ object XlsxSurgicalWriter {
       }
     }
 
-    // 5. Update <mergeCells>...</mergeCells>
+    // 5. Update <autoFilter .../> (must precede <mergeCells> per OOXML schema order)
+    val autoFilterXml = buildAutoFilterXml(sheet)
+    val autoFilterRegex = Regex("<autoFilter\\b[^>]*>[\\s\\S]*?</autoFilter>|<autoFilter\\b[^>]*/>")
+    xml = if (autoFilterRegex.containsMatchIn(xml)) {
+      if (autoFilterXml.isNotEmpty()) {
+        autoFilterRegex.replaceFirst(xml, Regex.escapeReplacement(autoFilterXml))
+      } else {
+        autoFilterRegex.replaceFirst(xml, "")
+      }
+    } else if (autoFilterXml.isNotEmpty()) {
+      val afterSheetData = xml.indexOf("</sheetData>")
+      if (afterSheetData >= 0) {
+        val insertPos = afterSheetData + "</sheetData>".length
+        xml.substring(0, insertPos) + autoFilterXml + xml.substring(insertPos)
+      } else {
+        xml
+      }
+    } else {
+      xml
+    }
+
+    // 6. Update <mergeCells>...</mergeCells>
     val mergeXml = buildMergeCellsXml(sheet.merges)
     val mergeRegex = Regex("<mergeCells\\b[^>]*>[\\s\\S]*?</mergeCells>|<mergeCells\\b[^>]*/>")
     xml = if (mergeRegex.containsMatchIn(xml)) {
@@ -298,10 +347,15 @@ object XlsxSurgicalWriter {
         mergeRegex.replaceFirst(xml, "")
       }
     } else if (mergeXml.isNotEmpty()) {
-      // OOXML schema order: <mergeCells> goes right after </sheetData> (or after <autoFilter>/<sortState>)
-      val afterSheetData = xml.indexOf("</sheetData>")
-      if (afterSheetData >= 0) {
-        val insertPos = afterSheetData + "</sheetData>".length
+      // OOXML schema order: <mergeCells> goes right after </autoFilter> / </sheetData>
+      val autoFilterMatch = Regex("</autoFilter>|<autoFilter\\b[^>]*/>").find(xml)
+      val insertPos = if (autoFilterMatch != null) {
+        autoFilterMatch.range.last + 1
+      } else {
+        val afterSheetData = xml.indexOf("</sheetData>")
+        if (afterSheetData >= 0) afterSheetData + "</sheetData>".length else -1
+      }
+      if (insertPos >= 0) {
         xml.substring(0, insertPos) + mergeXml + xml.substring(insertPos)
       } else {
         xml
@@ -311,6 +365,67 @@ object XlsxSurgicalWriter {
     }
 
     return xml
+  }
+
+  private fun computeSheetDimensionRef(sheet: XlsxWorksheet): String {
+    var maxR = 0
+    var maxC = 0
+    for ((r, rowMap) in sheet.cellsByRow) {
+      if (rowMap.isNotEmpty()) {
+        if (r > maxR) maxR = r
+        val rowMaxC = rowMap.keys.maxOrNull() ?: 0
+        if (rowMaxC > maxC) maxC = rowMaxC
+      }
+    }
+    for (m in sheet.merges) {
+      if (m.endRow > maxR) maxR = m.endRow
+      if (m.endCol > maxC) maxC = m.endCol
+    }
+    return "A1:${XlsxPcParser.colIndexToLetters(maxC)}${maxR + 1}"
+  }
+
+  private fun buildAutoFilterXml(sheet: XlsxWorksheet): String {
+    val afRow = sheet.autoFilterRow ?: return ""
+    var maxCol = sheet.cellsByRow[afRow]?.keys?.maxOrNull() ?: 0
+    var maxRow = afRow
+    for ((r, rowMap) in sheet.cellsByRow) {
+      if (r >= afRow && rowMap.isNotEmpty()) {
+        if (r > maxRow) maxRow = r
+        val rowMaxC = rowMap.keys.maxOrNull() ?: 0
+        if (rowMaxC > maxCol) maxCol = rowMaxC
+      }
+    }
+    val endColLetters = XlsxPcParser.colIndexToLetters(maxCol.coerceAtLeast(0))
+    return """<autoFilter ref="A${afRow + 1}:$endColLetters${maxRow + 1}"/>"""
+  }
+
+  private fun patchSheetTabColor(xml: String, tabColorHex: String?): String {
+    val cleanedXml = xml.replace(Regex("<tabColor\\b[^>]*/>"), "")
+    if (tabColorHex.isNullOrBlank()) {
+      return cleanedXml.replace(Regex("<sheetPr\\s*/>|<sheetPr></sheetPr>"), "")
+    }
+    val rgb = normalizeArgbHex(tabColorHex, "FF185C37")
+    val tabTag = """<tabColor rgb="$rgb"/>"""
+    val selfClosingSheetPr = Regex("<sheetPr([^>]*?)/>")
+    val openSheetPr = Regex("<sheetPr([^>]*?)>")
+    return when {
+      selfClosingSheetPr.containsMatchIn(cleanedXml) -> {
+        replaceFirstMatch(selfClosingSheetPr, cleanedXml) { m ->
+          "<sheetPr${m.groupValues[1]}>$tabTag</sheetPr>"
+        }
+      }
+      openSheetPr.containsMatchIn(cleanedXml) -> {
+        replaceFirstMatch(openSheetPr, cleanedXml) { m ->
+          "<sheetPr${m.groupValues[1]}>$tabTag"
+        }
+      }
+      else -> {
+        val openWs = Regex("<worksheet\\b[^>]*>")
+        replaceFirstMatch(openWs, cleanedXml) { m ->
+          "${m.value}<sheetPr>$tabTag</sheetPr>"
+        }
+      }
+    }
   }
 
   private fun patchSheetViewsFreezePane(xml: String, frozenRows: Int, frozenCols: Int): String {
@@ -616,20 +731,47 @@ object XlsxSurgicalWriter {
       .maxOrNull() ?: 1
   }
 
+  private fun parseWorkbookRelTargetPaths(relsXml: String): Map<String, String> {
+    val out = HashMap<String, String>()
+    if (relsXml.isBlank()) return out
+    val relTagRegex = Regex("<Relationship\\b[^>]*/>")
+    val idRegex = Regex("""Id="([^"]*)"""")
+    val targetRegex = Regex("""Target="([^"]*)"""")
+    for (m in relTagRegex.findAll(relsXml)) {
+      val tag = m.value
+      val id = idRegex.find(tag)?.groupValues?.getOrNull(1) ?: continue
+      val rawTarget = targetRegex.find(tag)?.groupValues?.getOrNull(1)?.replace('\\', '/') ?: continue
+      val normalized = if (rawTarget.startsWith("/")) rawTarget.trimStart('/') else if (rawTarget.startsWith("xl/")) rawTarget else "xl/$rawTarget"
+      out[id] = normalized
+    }
+    return out
+  }
+
   private fun patchWorkbookXml(
     xml: String,
     sheets: List<XlsxWorksheet>,
     newSheets: List<NewSheetRegistration>,
+    deletedPaths: Set<String>,
+    rIdToPathMap: Map<String, String>,
   ): String {
     var out = xml
-    // Update existing sheet names in order
     val sheetTagRegex = Regex("<sheet\\b[^>]*/>")
-    val existingSheets = sheets.filter { it.xmlEntryPath != null }
-    var idx = 0
+    val rIdAttrRegex = Regex("""r:id="([^"]*)"""")
+    val existingByPath = sheets.filter { it.xmlEntryPath != null }.associateBy { it.xmlEntryPath!! }
+    val existingOrdered = sheets.filter { it.xmlEntryPath != null }
+    var fallbackIdx = 0
+
     out = sheetTagRegex.replace(out) { match ->
-      val ws = existingSheets.getOrNull(idx++) ?: return@replace match.value
+      val tag = match.value
+      val rId = rIdAttrRegex.find(tag)?.groupValues?.getOrNull(1)
+      val path = rId?.let { rIdToPathMap[it] }
+      if (path != null && path in deletedPaths) {
+        return@replace ""
+      }
+      val ws = if (path != null) existingByPath[path] else existingOrdered.getOrNull(fallbackIdx++)
+      if (ws == null) return@replace tag
       val escapedName = escapeXml(ws.name)
-      match.value.replace(Regex("""name="[^"]*""""), Regex.escapeReplacement("""name="$escapedName""""))
+      tag.replace(Regex("""name="[^"]*""""), Regex.escapeReplacement("""name="$escapedName""""))
     }
     if (newSheets.isNotEmpty() && out.contains("</sheets>")) {
       val addedTags = newSheets.joinToString("") { reg ->
@@ -643,11 +785,15 @@ object XlsxSurgicalWriter {
   private fun patchWorkbookRelsXml(
     xml: String,
     removeCalcChain: Boolean,
+    deletedRIds: Set<String>,
     newSheets: List<NewSheetRegistration>,
   ): String {
     var out = xml
     if (removeCalcChain) {
       out = out.replace(Regex("""<Relationship\b[^>]*calcChain\.xml[^>]*/>"""), "")
+    }
+    for (rId in deletedRIds) {
+      out = out.replace(Regex("""<Relationship\b[^>]*Id="${Regex.escape(rId)}"[^>]*/>"""), "")
     }
     if (newSheets.isNotEmpty() && out.contains("</Relationships>")) {
       val added = newSheets.joinToString("") { reg ->
@@ -661,11 +807,15 @@ object XlsxSurgicalWriter {
   private fun patchContentTypesXml(
     xml: String,
     removeCalcChain: Boolean,
+    deletedPartNames: Set<String>,
     newSheets: List<NewSheetRegistration>,
   ): String {
     var out = xml
     if (removeCalcChain) {
       out = out.replace(Regex("""<Override\b[^>]*calcChain\.xml[^>]*/>"""), "")
+    }
+    for (partName in deletedPartNames) {
+      out = out.replace(Regex("""<Override\b[^>]*PartName="${Regex.escape(partName)}"[^>]*/>"""), "")
     }
     if (newSheets.isNotEmpty() && out.contains("</Types>")) {
       val added = newSheets.joinToString("") { reg ->
@@ -718,7 +868,7 @@ object XlsxSurgicalWriter {
     borderId: Int,
     style: XlsxCellStyle,
   ): String {
-    val hasAlign = style.horizontalAlign != null || style.verticalAlign != "bottom" || style.wrapText
+    val hasAlign = style.horizontalAlign != null || style.verticalAlign != "bottom" || style.wrapText || style.indentLevel > 0
     val sb = StringBuilder()
     sb.append("""<xf numFmtId="$numFmtId" fontId="$fontId" fillId="$fillId" borderId="$borderId" xfId="0"""")
     if (numFmtId > 0) sb.append(""" applyNumberFormat="1"""")
@@ -735,6 +885,7 @@ object XlsxSurgicalWriter {
       }
       sb.append(""" vertical="$v"""")
       if (style.wrapText) sb.append(""" wrapText="1"""")
+      if (style.indentLevel > 0) sb.append(""" indent="${style.indentLevel}"""")
       sb.append("/></xf>")
     } else {
       sb.append("/>")
@@ -743,7 +894,10 @@ object XlsxSurgicalWriter {
   }
 
   private fun buildFreshWorksheetXml(sheet: XlsxWorksheet): String {
-    val dimRef = "A1:${XlsxPcParser.colIndexToLetters((sheet.colCount - 1).coerceAtLeast(0))}${sheet.rowCount.coerceAtLeast(1)}"
+    val dimRef = computeSheetDimensionRef(sheet)
+    val sheetPrXml = sheet.tabColorHex?.takeIf { it.isNotBlank() }?.let { hex ->
+      """<sheetPr><tabColor rgb="${normalizeArgbHex(hex, "FF185C37")}"/></sheetPr>"""
+    }.orEmpty()
     val paneXml = if (sheet.frozenRows > 0 || sheet.frozenCols > 0) {
       val topLeft = "${XlsxPcParser.colIndexToLetters(sheet.frozenCols)}${sheet.frozenRows + 1}"
       val activePane = when {
@@ -762,11 +916,13 @@ object XlsxSurgicalWriter {
     return buildString {
       append("""<?xml version="1.0" encoding="UTF-8" standalone="yes"?>""")
       append("""<worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">""")
+      append(sheetPrXml)
       append("""<dimension ref="$dimRef"/>""")
       append("""<sheetViews><sheetView workbookViewId="0">$paneXml</sheetView></sheetViews>""")
       append("""<sheetFormatPr defaultRowHeight="$defaultRowPt"/>""")
       append(buildColsXml(sheet))
       append(buildSheetDataXml(sheet))
+      append(buildAutoFilterXml(sheet))
       append(buildMergeCellsXml(sheet.merges))
       append("</worksheet>")
     }

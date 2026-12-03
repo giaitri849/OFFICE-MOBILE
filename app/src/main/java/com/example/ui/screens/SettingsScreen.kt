@@ -46,7 +46,6 @@ import com.example.data.model.ThemePreference
 import com.example.data.model.ViewMode
 import com.example.ui.EduOfficeUiState
 import com.example.ui.components.AccountAvatar
-
 import androidx.compose.foundation.layout.size
 import com.example.data.repository.AppUpdateRepository
 
@@ -202,7 +201,32 @@ fun SettingsScreen(
               text = "Phiên bản hiện tại: v${update.currentVersionName} (build ${update.currentVersionCode})",
               style = MaterialTheme.typography.titleSmall,
             )
-            Spacer(modifier = Modifier.height(4.dp))
+            Spacer(modifier = Modifier.height(8.dp))
+            Surface(
+              shape = RoundedCornerShape(12.dp),
+              color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+              modifier = Modifier.fillMaxWidth(),
+            ) {
+              Row(
+                modifier = Modifier.padding(horizontal = 12.dp, vertical = 9.dp),
+                verticalAlignment = Alignment.CenterVertically,
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.VerifiedUser,
+                  contentDescription = null,
+                  tint = MaterialTheme.colorScheme.primary,
+                  modifier = Modifier.size(18.dp),
+                )
+                Spacer(modifier = Modifier.width(8.dp))
+                Text(
+                  text = "Phiên bản chính thức • Sử dụng vĩnh viễn",
+                  style = MaterialTheme.typography.bodySmall,
+                  color = MaterialTheme.colorScheme.onSurface,
+                  modifier = Modifier.testTag("settings_permanent_license_text"),
+                )
+              }
+            }
+            Spacer(modifier = Modifier.height(6.dp))
             Text(
               text = "Nguồn phát hành: ${AppUpdateRepository.GITHUB_OWNER}/${AppUpdateRepository.GITHUB_REPO} (${AppUpdateRepository.WORKFLOW_FILE})",
               style = MaterialTheme.typography.bodySmall,

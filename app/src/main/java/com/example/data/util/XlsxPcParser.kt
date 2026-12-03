@@ -16,7 +16,11 @@ import kotlin.math.roundToInt
  */
 object XlsxPcParser {
   private const val MAX_ENTRY_BYTES = 24 * 1024 * 1024 // 24 MB guard per XML entry
-  private const val MAX_SHEET_COLS = 512
+  const val MAX_SHEET_COLS = 512
+  const val MIN_PC_GRID_COLS = 26 // A -> Z
+  const val MIN_PC_GRID_ROWS = 100 // 1 -> 100
+  const val EXTRA_BUFFER_COLS = 15
+  const val EXTRA_BUFFER_ROWS = 50
 
   internal var pullParserProvider: () -> XmlPullParser = { Xml.newPullParser() }
 
@@ -204,10 +208,11 @@ object XlsxPcParser {
               sharedStrings = sharedStrings,
               styles = styles,
               isDate1904 = isDate1904,
+              themeColors = themeColors,
               xmlEntryPath = actualPath,
             )
           }.getOrElse {
-            XlsxWorksheet(name = meta.name, sheetIndex = idx, rowCount = 1, colCount = 1, xmlEntryPath = actualPath)
+            XlsxWorksheet(name = meta.name, sheetIndex = idx, rowCount = MIN_PC_GRID_ROWS, colCount = MIN_PC_GRID_COLS, xmlEntryPath = actualPath)
           }
           worksheets.add(parsedSheet)
         }
@@ -231,10 +236,11 @@ object XlsxPcParser {
             sharedStrings = sharedStrings,
             styles = styles,
             isDate1904 = isDate1904,
+            themeColors = themeColors,
             xmlEntryPath = key,
           )
         }.getOrElse {
-          XlsxWorksheet(name = "Sheet${idx + 1}", sheetIndex = idx, rowCount = 1, colCount = 1, xmlEntryPath = key)
+          XlsxWorksheet(name = "Sheet${idx + 1}", sheetIndex = idx, rowCount = MIN_PC_GRID_ROWS, colCount = MIN_PC_GRID_COLS, xmlEntryPath = key)
         }
         worksheets.add(ws)
       }
@@ -490,6 +496,7 @@ object XlsxPcParser {
     var curXfHAlign: String? = null
     var curXfVAlign = "bottom"
     var curXfWrap = false
+    var curXfIndent = 0
 
     var event = parser.eventType
     while (event != XmlPullParser.END_DOCUMENT) {
@@ -590,6 +597,7 @@ object XlsxPcParser {
               curXfHAlign = null
               curXfVAlign = "bottom"
               curXfWrap = false
+              curXfIndent = 0
             }
             "alignment" -> if (inCellXfs && section == "cellXfs") {
               curXfHAlign = when (attr(parser, "horizontal")?.lowercase(Locale.US)) {
@@ -606,6 +614,7 @@ object XlsxPcParser {
               }
               val wrap = attr(parser, "wrapText")
               curXfWrap = wrap == "1" || wrap.equals("true", ignoreCase = true)
+              curXfIndent = attr(parser, "indent")?.toIntOrNull()?.coerceIn(0, 12) ?: 0
             }
           }
         }
@@ -671,6 +680,7 @@ object XlsxPcParser {
                   borderLeft = border.left,
                   numFmtId = curXfNumFmtId,
                   formatCode = numFmts[curXfNumFmtId],
+                  indentLevel = curXfIndent,
                 )
               )
             }
@@ -745,6 +755,7 @@ object XlsxPcParser {
     sharedStrings: List<String>,
     styles: List<XlsxCellStyle>,
     isDate1904: Boolean,
+    themeColors: List<String> = defaultThemeColors,
     xmlEntryPath: String? = null,
   ): XlsxWorksheet {
     val colWidthsPx = HashMap<Int, Int>()
@@ -756,10 +767,12 @@ object XlsxPcParser {
 
     var frozenRows = 0
     var frozenCols = 0
-    var maxRowIdx = 0
-    var maxColIdx = 0
-    var defaultColWidthPx = 64
+    var maxRowIdx = -1
+    var maxColIdx = -1
+    var defaultColWidthPx = 76
     var defaultRowHeightPx = 24
+    var tabColorHex: String? = null
+    var autoFilterRow: Int? = null
 
     val parser = createParser(xmlBytes)
     var currentRowIndex = -1
@@ -787,6 +800,16 @@ object XlsxPcParser {
         XmlPullParser.START_TAG -> {
           val tag = localTag(parser.name)
           when (tag) {
+            "tabColor" -> {
+              tabColorHex = resolveExcelColor(parser, themeColors)
+            }
+            "autoFilter" -> {
+              attr(parser, "ref")?.let { ref ->
+                parseMergeRegion(ref)?.let { reg ->
+                  autoFilterRow = reg.startRow
+                }
+              }
+            }
             "sheetFormatPr" -> {
               attr(parser, "defaultRowHeight")?.toFloatOrNull()?.let { pt ->
                 defaultRowHeightPx = (pt * 1.333f).roundToInt().coerceIn(20, 120)
@@ -969,8 +992,12 @@ object XlsxPcParser {
       event = parser.next()
     }
 
-    val finalRows = (maxRowIdx + 1).coerceAtLeast(1)
-    val finalCols = (maxColIdx + 1).coerceIn(1, MAX_SHEET_COLS)
+    val dataRows = (maxRowIdx + 1).coerceAtLeast(0)
+    val dataCols = (maxColIdx + 1).coerceAtLeast(0)
+    // Always initialize a wide PC Excel canvas: at least 26 cols (A->Z) x 100 rows (1->100),
+    // and when data is larger, expand by +15 cols and +50 rows so the user always has open workspace.
+    val finalRows = maxOf(dataRows + EXTRA_BUFFER_ROWS, MIN_PC_GRID_ROWS)
+    val finalCols = maxOf(dataCols + EXTRA_BUFFER_COLS, MIN_PC_GRID_COLS).coerceIn(MIN_PC_GRID_COLS, MAX_SHEET_COLS)
 
     return XlsxWorksheet(
       name = name,
@@ -988,6 +1015,8 @@ object XlsxPcParser {
       defaultColWidthPx = defaultColWidthPx,
       defaultRowHeightPx = defaultRowHeightPx,
       xmlEntryPath = xmlEntryPath,
+      tabColorHex = tabColorHex,
+      autoFilterRow = autoFilterRow,
     )
   }
 

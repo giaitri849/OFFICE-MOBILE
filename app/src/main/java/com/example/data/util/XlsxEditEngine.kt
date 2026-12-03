@@ -1,15 +1,8 @@
 package com.example.data.util
 
 import java.math.BigDecimal
-import java.math.RoundingMode
-import java.text.DecimalFormat
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
-import kotlin.math.abs
-import kotlin.math.floor
-import kotlin.math.pow
-import kotlin.math.sqrt
+import kotlin.math.roundToInt
 
 data class XlsxRange(
   val startRow: Int,
@@ -38,10 +31,20 @@ data class XlsxRange(
   }
 }
 
-enum class XlsxBorderPreset {
-  ALL,
-  OUTER,
-  NONE,
+enum class XlsxBorderPreset(val labelVi: String) {
+  ALL("Tất cả viền"),
+  OUTER("Viền ngoài"),
+  OUTER_THICK("Viền ngoài đậm"),
+  BOTTOM_DOUBLE("Viền đôi dưới"),
+  TOP_ONLY("Chỉ viền trên"),
+  BOTTOM_ONLY("Chỉ viền dưới"),
+  NONE("Xóa viền"),
+}
+
+enum class XlsxClearMode(val labelVi: String) {
+  CONTENTS("Xóa nội dung"),
+  FORMATS("Xóa định dạng"),
+  ALL("Xóa tất cả"),
 }
 
 enum class XlsxNumberFormatPreset(
@@ -52,30 +55,46 @@ enum class XlsxNumberFormatPreset(
 ) {
   GENERAL("Chung (General)", "Chung", 0, "General"),
   TEXT("Văn bản (@)", "Văn bản", 49, "@"),
-  THOUSANDS("Số (#,##0)", "#,##0", 3, "#,##0"),
+  THOUSANDS("Số nguyên (#,##0)", "#,##0", 3, "#,##0"),
   DECIMAL("Thập phân (#,##0.00)", "0.00", 4, "#,##0.00"),
+  CURRENCY_VND("Tiền tệ (#,##0 ₫)", "VND ₫", 164, "#,##0 \"₫\""),
   PERCENT("Phần trăm (0.0%)", "0.0%", 10, "0.0%"),
   DATE("Ngày (dd/MM/yyyy)", "Ngày", 14, "dd/MM/yyyy"),
 }
 
+data class XlsxClipboardCell(
+  val rowOffset: Int,
+  val colOffset: Int,
+  val displayText: String,
+  val formula: String?,
+  val rawValue: String,
+  val isNumeric: Boolean,
+  val isForceText: Boolean,
+  val style: XlsxCellStyle?,
+)
+
+data class XlsxClipboardData(
+  val rowCount: Int,
+  val colCount: Int,
+  val cells: List<XlsxClipboardCell>,
+  val isCut: Boolean = false,
+  val sourceSheetIndex: Int = 0,
+  val sourceRange: XlsxRange? = null,
+)
+
 /**
- * Pure-Kotlin offline PC Excel Editing & Live Formula Engine.
+ * Pure-Kotlin offline PC Excel Editing Engine.
  * - Preserves leading zeros on CCCD, phone numbers, codes, apostrophe-prefixed text, and '@' cells.
- * - Evaluates live formulas (SUM, AVERAGE, COUNT, COUNTA, MIN, MAX, IF, ROUND, ABS, CONCAT, etc.)
- *   with automatic dependent-cell propagation and error guards (#DIV/0!, #REF!, #ERR!).
+ * - Delegates live formula evaluation (35+ Math/Stats/Logic/Lookup/Text/Date functions) to [XlsxFormulaEngine].
  * - Never mutates original style indices (0..originalStyleCount-1); only appends new styles cleanly.
- * - Handles row/col insertion & deletion, merge/unmerge, resizing, freeze panes, and sheet management.
+ * - Supports full PC Excel operations: Copy/Cut/Paste/Paste Values, Format Painter, Borders, Decimals,
+ *   Indent, Clear, Hide/Unhide, Expand Grid, AutoFit, AutoSum, Fill Down/Right, Sheet Duplicate/Delete/TabColor.
  */
 object XlsxEditEngine {
   private val leadingZeroDigitsRegex = Regex("^0\\d+$")
   private val leadingZeroSignedRegex = Regex("^\\+\\d{6,}$")
   private val cellRefRegex = Regex("""\$?([A-Za-z]+)\$?(\d+)""")
-  private val rangeRegex = Regex("""\$?([A-Za-z]+)\$?(\d+):\$?([A-Za-z]+)\$?(\d+)""")
 
-  /**
-   * Returns true if user input must be stored as Text to protect leading zeros (CCCD, phone numbers),
-   * explicit apostrophe prefix, or cells already formatted as Text (@).
-   */
   fun shouldForceText(rawInput: String, currentStyle: XlsxCellStyle?): Boolean {
     if (rawInput.startsWith("'")) return true
     if (currentStyle != null && (currentStyle.numFmtId == 49 || currentStyle.formatCode == "@")) {
@@ -88,10 +107,6 @@ object XlsxEditEngine {
     return false
   }
 
-  /**
-   * Edits a single cell value/formula and automatically recalculates all dependent formula cells
-   * on the same worksheet.
-   */
   fun editCell(
     workbook: XlsxWorkbookDocument,
     sheetIndex: Int,
@@ -209,13 +224,17 @@ object XlsxEditEngine {
     return replaceSheet(workbook, sheetIndex, recalculated)
   }
 
-  /**
-   * Clears contents and formulas in the given range while preserving cell styles, then recalculates formulas.
-   */
   fun clearRangeContents(
     workbook: XlsxWorkbookDocument,
     sheetIndex: Int,
     range: XlsxRange,
+  ): XlsxWorkbookDocument = clearRange(workbook, sheetIndex, range, XlsxClearMode.CONTENTS)
+
+  fun clearRange(
+    workbook: XlsxWorkbookDocument,
+    sheetIndex: Int,
+    range: XlsxRange,
+    mode: XlsxClearMode,
   ): XlsxWorkbookDocument {
     if (sheetIndex !in workbook.sheets.indices) return workbook
     val sheet = workbook.sheets[sheetIndex]
@@ -225,16 +244,29 @@ object XlsxEditEngine {
       val rowMap = nextCellsByRow[r] ?: continue
       for (c in range.minCol..range.maxCol) {
         val existing = rowMap[c] ?: continue
-        if (existing.styleIndex > 0) {
-          rowMap[c] = existing.copy(
-            displayText = "",
-            formula = null,
-            rawValue = "",
-            isNumeric = false,
-            isForceText = false,
-          )
-        } else {
-          rowMap.remove(c)
+        when (mode) {
+          XlsxClearMode.CONTENTS -> {
+            if (existing.styleIndex > 0) {
+              rowMap[c] = existing.copy(
+                displayText = "",
+                formula = null,
+                rawValue = "",
+                isNumeric = false,
+                isForceText = false,
+              )
+            } else {
+              rowMap.remove(c)
+            }
+          }
+          XlsxClearMode.FORMATS -> {
+            val formatted = if (existing.isNumeric && existing.rawValue.isNotBlank()) {
+              XlsxNumberFormatter.formatNumericCell(existing.rawValue, 0, "General", workbook.isDate1904)
+            } else existing.displayText
+            rowMap[c] = existing.copy(styleIndex = 0, displayText = formatted)
+          }
+          XlsxClearMode.ALL -> {
+            rowMap.remove(c)
+          }
         }
       }
       if (rowMap.isEmpty()) nextCellsByRow.remove(r)
@@ -244,10 +276,129 @@ object XlsxEditEngine {
     return replaceSheet(workbook, sheetIndex, recalculateSheet(updated, workbook.styles, workbook.isDate1904))
   }
 
-  /**
-   * Recalculates every formula cell on [sheet] safely, updating cached rawValue & formatted displayText.
-   * Never crashes on syntax errors or division by zero (#DIV/0!, #REF!, #ERR!).
-   */
+  fun copyRange(
+    workbook: XlsxWorkbookDocument,
+    sheetIndex: Int,
+    range: XlsxRange,
+    isCut: Boolean = false,
+  ): XlsxClipboardData? {
+    if (sheetIndex !in workbook.sheets.indices) return null
+    val sheet = workbook.sheets[sheetIndex]
+    val items = mutableListOf<XlsxClipboardCell>()
+    for (r in range.minRow..range.maxRow) {
+      for (c in range.minCol..range.maxCol) {
+        val cell = sheet.cellsByRow[r]?.get(c)
+        val style = cell?.styleIndex?.let { workbook.styles.getOrNull(it) }
+        if (cell != null) {
+          items.add(
+            XlsxClipboardCell(
+              rowOffset = r - range.minRow,
+              colOffset = c - range.minCol,
+              displayText = cell.displayText,
+              formula = cell.formula,
+              rawValue = cell.rawValue,
+              isNumeric = cell.isNumeric,
+              isForceText = cell.isForceText,
+              style = style,
+            )
+          )
+        }
+      }
+    }
+    return XlsxClipboardData(
+      rowCount = range.maxRow - range.minRow + 1,
+      colCount = range.maxCol - range.minCol + 1,
+      cells = items,
+      isCut = isCut,
+      sourceSheetIndex = sheetIndex,
+      sourceRange = range,
+    )
+  }
+
+  fun pasteRange(
+    workbook: XlsxWorkbookDocument,
+    sheetIndex: Int,
+    targetRow: Int,
+    targetCol: Int,
+    clipboard: XlsxClipboardData,
+    valuesOnly: Boolean = false,
+  ): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices) return workbook
+    var working = workbook
+    val rowDelta = clipboard.sourceRange?.let { targetRow - it.minRow } ?: 0
+    val colDelta = clipboard.sourceRange?.let { targetCol - it.minCol } ?: 0
+
+    if (clipboard.isCut && clipboard.sourceRange != null) {
+      working = clearRange(working, clipboard.sourceSheetIndex, clipboard.sourceRange, XlsxClearMode.ALL)
+    }
+
+    val sheet = working.sheets[sheetIndex]
+    val nextStyles = working.styles.toMutableList()
+    val nextCellsByRow = copyCellsMap(sheet.cellsByRow)
+
+    // Clear destination footprint first
+    for (dr in 0 until clipboard.rowCount) {
+      for (dc in 0 until clipboard.colCount) {
+        val r = targetRow + dr
+        val c = targetCol + dc
+        if (!valuesOnly) {
+          nextCellsByRow[r]?.remove(c)
+        }
+      }
+    }
+
+    for (item in clipboard.cells) {
+      val r = targetRow + item.rowOffset
+      val c = targetCol + item.colOffset
+      val addr = "${XlsxPcParser.colIndexToLetters(c)}${r + 1}"
+      val rowMap = nextCellsByRow.getOrPut(r) { HashMap() }
+      val existingStyleIdx = rowMap[c]?.styleIndex?.takeIf { it in nextStyles.indices } ?: 0
+      val destStyleIdx = if (valuesOnly || item.style == null) {
+        existingStyleIdx
+      } else {
+        resolveOrAppendStyle(nextStyles, item.style)
+      }
+      val shiftedFormula = if (valuesOnly) null else item.formula?.let {
+        shiftRelativeFormula(it, rowDelta, colDelta)
+      }
+      val destStyle = nextStyles.getOrNull(destStyleIdx)
+      val display = if (shiftedFormula == null && item.isNumeric && item.rawValue.isNotBlank()) {
+        XlsxNumberFormatter.formatNumericCell(item.rawValue, destStyle?.numFmtId ?: 0, destStyle?.formatCode, working.isDate1904)
+      } else {
+        item.displayText
+      }
+      rowMap[c] = XlsxCell(
+        row = r,
+        col = c,
+        address = addr,
+        displayText = display,
+        formula = shiftedFormula,
+        rawValue = item.rawValue,
+        isNumeric = item.isNumeric,
+        styleIndex = destStyleIdx,
+        isForceText = item.isForceText,
+      )
+    }
+
+    val updatedSheet = sheet.copy(
+      rowCount = maxOf(sheet.rowCount, targetRow + clipboard.rowCount),
+      colCount = maxOf(sheet.colCount, targetCol + clipboard.colCount),
+      cellsByRow = nextCellsByRow,
+    )
+    val recalculated = recalculateSheet(updatedSheet, nextStyles, working.isDate1904)
+    return working.copy(
+      styles = nextStyles,
+      sheets = working.sheets.mapIndexed { idx, ws -> if (idx == sheetIndex) recalculated else ws },
+    )
+  }
+
+  fun applyFormatPainter(
+    workbook: XlsxWorkbookDocument,
+    sheetIndex: Int,
+    targetRange: XlsxRange,
+    sourceStyle: XlsxCellStyle,
+  ): XlsxWorkbookDocument = applyStyleToRange(workbook, sheetIndex, targetRange) { sourceStyle }
+
   fun recalculateSheet(
     sheet: XlsxWorksheet,
     styles: List<XlsxCellStyle>,
@@ -271,7 +422,7 @@ object XlsxEditEngine {
       }
       if (key in visited) return "#REF!"
       val expr = formula.removePrefix("=").trim()
-      val result = evaluateExpression(expr, visited + key, ::evalCellAt)
+      val result = XlsxFormulaEngine.evaluate(expr, visited + key, isDate1904, ::evalCellAt)
       evalCache[key] = result
       return result
     }
@@ -309,11 +460,6 @@ object XlsxEditEngine {
     return sheet.copy(cellsByRow = nextCellsByRow)
   }
 
-  /**
-   * Applies a style transformation to every cell in [range].
-   * Strictly appends new styles after [workbook.originalStyleCount] so existing style indices
-   * referenced by unmodified cells are NEVER mutated.
-   */
   fun applyStyleToRange(
     workbook: XlsxWorkbookDocument,
     sheetIndex: Int,
@@ -384,6 +530,55 @@ object XlsxEditEngine {
     )
   }
 
+  fun adjustDecimalPlaces(
+    workbook: XlsxWorkbookDocument,
+    sheetIndex: Int,
+    range: XlsxRange,
+    delta: Int,
+  ): XlsxWorkbookDocument {
+    return applyStyleToRange(workbook, sheetIndex, range) { cur ->
+      val code = cur.formatCode ?: when (cur.numFmtId) {
+        3 -> "#,##0"
+        4 -> "#,##0.00"
+        9 -> "0%"
+        10 -> "0.00%"
+        else -> "#,##0"
+      }
+      val isPercent = code.contains('%')
+      val isVnd = code.contains('₫')
+      val dotIdx = code.indexOf('.')
+      val currentDecimals = if (dotIdx >= 0) {
+        code.substring(dotIdx + 1).takeWhile { it == '0' || it == '#' }.length
+      } else 0
+      val nextDecimals = (currentDecimals + delta).coerceIn(0, 6)
+      val decPart = if (nextDecimals > 0) ".${"0".repeat(nextDecimals)}" else ""
+      val nextCode = when {
+        isPercent -> "0$decPart%"
+        isVnd -> "#,##0$decPart \"₫\""
+        else -> "#,##0$decPart"
+      }
+      val nextFmtId = when (nextCode) {
+        "#,##0" -> 3
+        "#,##0.00" -> 4
+        "0%" -> 9
+        "0.00%" -> 10
+        else -> 165 + nextDecimals + (if (isPercent) 10 else 0) + (if (isVnd) 20 else 0)
+      }
+      cur.copy(numFmtId = nextFmtId, formatCode = nextCode)
+    }
+  }
+
+  fun adjustIndent(
+    workbook: XlsxWorkbookDocument,
+    sheetIndex: Int,
+    range: XlsxRange,
+    delta: Int,
+  ): XlsxWorkbookDocument {
+    return applyStyleToRange(workbook, sheetIndex, range) { cur ->
+      cur.copy(indentLevel = (cur.indentLevel + delta).coerceIn(0, 8))
+    }
+  }
+
   fun applyBordersToRange(
     workbook: XlsxWorkbookDocument,
     sheetIndex: Int,
@@ -398,6 +593,8 @@ object XlsxEditEngine {
 
     val thinEdge = XlsxBorderEdge(style = "thin", colorHex = colorHex)
     val mediumEdge = XlsxBorderEdge(style = "medium", colorHex = colorHex)
+    val thickEdge = XlsxBorderEdge(style = "thick", colorHex = colorHex)
+    val doubleEdge = XlsxBorderEdge(style = "double", colorHex = colorHex)
 
     for (r in range.minRow..range.maxRow) {
       val rowMap = nextCellsByRow.getOrPut(r) { HashMap() }
@@ -417,6 +614,21 @@ object XlsxEditEngine {
             borderBottom = if (r == range.maxRow) mediumEdge else curStyle.borderBottom,
             borderLeft = if (c == range.minCol) mediumEdge else curStyle.borderLeft,
             borderRight = if (c == range.maxCol) mediumEdge else curStyle.borderRight,
+          )
+          XlsxBorderPreset.OUTER_THICK -> curStyle.copy(
+            borderTop = if (r == range.minRow) thickEdge else curStyle.borderTop,
+            borderBottom = if (r == range.maxRow) thickEdge else curStyle.borderBottom,
+            borderLeft = if (c == range.minCol) thickEdge else curStyle.borderLeft,
+            borderRight = if (c == range.maxCol) thickEdge else curStyle.borderRight,
+          )
+          XlsxBorderPreset.BOTTOM_DOUBLE -> curStyle.copy(
+            borderBottom = if (r == range.maxRow) doubleEdge else curStyle.borderBottom,
+          )
+          XlsxBorderPreset.TOP_ONLY -> curStyle.copy(
+            borderTop = if (r == range.minRow) thinEdge else curStyle.borderTop,
+          )
+          XlsxBorderPreset.BOTTOM_ONLY -> curStyle.copy(
+            borderBottom = if (r == range.maxRow) thinEdge else curStyle.borderBottom,
           )
           XlsxBorderPreset.NONE -> curStyle.copy(
             borderTop = null,
@@ -456,7 +668,6 @@ object XlsxEditEngine {
     }
 
     if (overlapping.isNotEmpty()) {
-      // Unmerge any overlapping regions
       val remaining = sheet.merges.filterNot { it in overlapping }
       return replaceSheet(workbook, sheetIndex, sheet.copy(merges = remaining))
     }
@@ -464,7 +675,6 @@ object XlsxEditEngine {
     if (range.isSingleCell) return workbook
 
     val nextCellsByRow = copyCellsMap(sheet.cellsByRow)
-    // Preserve top-left value (or first non-empty cell value in range)
     var masterCell = nextCellsByRow[range.minRow]?.get(range.minCol)
     if (masterCell == null || masterCell.displayText.isBlank()) {
       outer@ for (r in range.minRow..range.maxRow) {
@@ -482,7 +692,6 @@ object XlsxEditEngine {
       }
     }
 
-    // Clear values in non-master slave cells (keep style for outer borders)
     for (r in range.minRow..range.maxRow) {
       val rowMap = nextCellsByRow[r] ?: continue
       for (c in range.minCol..range.maxCol) {
@@ -650,7 +859,7 @@ object XlsxEditEngine {
     val nextFrozenCols = if (sheet.frozenCols > insertIdx) sheet.frozenCols + 1 else sheet.frozenCols
 
     val updated = sheet.copy(
-      colCount = (sheet.colCount + 1).coerceAtMost(512),
+      colCount = (sheet.colCount + 1).coerceAtMost(XlsxPcParser.MAX_SHEET_COLS),
       frozenCols = nextFrozenCols,
       colWidthsPx = nextWidths,
       hiddenCols = nextHidden,
@@ -717,6 +926,46 @@ object XlsxEditEngine {
     return replaceSheet(workbook, sheetIndex, recalculateSheet(updated, workbook.styles, workbook.isDate1904))
   }
 
+  fun hideRows(workbook: XlsxWorkbookDocument, sheetIndex: Int, range: XlsxRange): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices) return workbook
+    val sheet = workbook.sheets[sheetIndex]
+    val toHide = (range.minRow..range.maxRow).toSet()
+    return replaceSheet(workbook, sheetIndex, sheet.copy(hiddenRows = sheet.hiddenRows + toHide))
+  }
+
+  fun unhideAllRows(workbook: XlsxWorkbookDocument, sheetIndex: Int): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices) return workbook
+    val sheet = workbook.sheets[sheetIndex]
+    return replaceSheet(workbook, sheetIndex, sheet.copy(hiddenRows = emptySet(), activeColumnFilters = emptyMap()))
+  }
+
+  fun hideCols(workbook: XlsxWorkbookDocument, sheetIndex: Int, range: XlsxRange): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices) return workbook
+    val sheet = workbook.sheets[sheetIndex]
+    val toHide = (range.minCol..range.maxCol).toSet()
+    return replaceSheet(workbook, sheetIndex, sheet.copy(hiddenCols = sheet.hiddenCols + toHide))
+  }
+
+  fun unhideAllCols(workbook: XlsxWorkbookDocument, sheetIndex: Int): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices) return workbook
+    val sheet = workbook.sheets[sheetIndex]
+    return replaceSheet(workbook, sheetIndex, sheet.copy(hiddenCols = emptySet()))
+  }
+
+  fun expandRows(workbook: XlsxWorkbookDocument, sheetIndex: Int, addCount: Int = 50): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices) return workbook
+    val sheet = workbook.sheets[sheetIndex]
+    val nextRows = (sheet.rowCount + addCount).coerceAtMost(5000)
+    return replaceSheet(workbook, sheetIndex, sheet.copy(rowCount = nextRows))
+  }
+
+  fun expandCols(workbook: XlsxWorkbookDocument, sheetIndex: Int, addCount: Int = 10): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices) return workbook
+    val sheet = workbook.sheets[sheetIndex]
+    val nextCols = (sheet.colCount + addCount).coerceAtMost(XlsxPcParser.MAX_SHEET_COLS)
+    return replaceSheet(workbook, sheetIndex, sheet.copy(colCount = nextCols))
+  }
+
   fun resizeColumn(
     workbook: XlsxWorkbookDocument,
     sheetIndex: Int,
@@ -726,7 +975,7 @@ object XlsxEditEngine {
     if (sheetIndex !in workbook.sheets.indices || col < 0) return workbook
     val sheet = workbook.sheets[sheetIndex]
     val nextWidths = sheet.colWidthsPx.toMutableMap()
-    nextWidths[col] = widthPx.coerceIn(36, 480)
+    nextWidths[col] = widthPx.coerceIn(36, 520)
     return replaceSheet(workbook, sheetIndex, sheet.copy(colWidthsPx = nextWidths))
   }
 
@@ -739,8 +988,241 @@ object XlsxEditEngine {
     if (sheetIndex !in workbook.sheets.indices || row < 0) return workbook
     val sheet = workbook.sheets[sheetIndex]
     val nextHeights = sheet.rowHeightsPx.toMutableMap()
-    nextHeights[row] = heightPx.coerceIn(18, 280)
+    nextHeights[row] = heightPx.coerceIn(18, 320)
     return replaceSheet(workbook, sheetIndex, sheet.copy(rowHeightsPx = nextHeights))
+  }
+
+  /**
+   * AutoFits a single column width to its longest visible text line (excluding multi-column merged spans).
+   */
+  fun autoFitColumn(workbook: XlsxWorkbookDocument, sheetIndex: Int, col: Int): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices || col < 0) return workbook
+    val sheet = workbook.sheets[sheetIndex]
+    val ideal = computeAutoFitColWidthPx(sheet, workbook.styles, col)
+    return resizeColumn(workbook, sheetIndex, col, ideal)
+  }
+
+  fun autoFitAllColumns(workbook: XlsxWorkbookDocument, sheetIndex: Int): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices) return workbook
+    val sheet = workbook.sheets[sheetIndex]
+    val populatedCols = sheet.cellsByRow.values.flatMap { it.keys }.toSet()
+    if (populatedCols.isEmpty()) return workbook
+    val nextWidths = sheet.colWidthsPx.toMutableMap()
+    for (c in populatedCols) {
+      nextWidths[c] = computeAutoFitColWidthPx(sheet, workbook.styles, c)
+    }
+    return replaceSheet(workbook, sheetIndex, sheet.copy(colWidthsPx = nextWidths))
+  }
+
+  fun autoFitAllRows(workbook: XlsxWorkbookDocument, sheetIndex: Int): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices) return workbook
+    val sheet = workbook.sheets[sheetIndex]
+    val nextHeights = sheet.rowHeightsPx.toMutableMap()
+    for ((r, rowMap) in sheet.cellsByRow) {
+      var bestHeight = sheet.defaultRowHeightPx
+      for ((c, cell) in rowMap) {
+        if (cell.displayText.isBlank()) continue
+        val style = workbook.styles.getOrNull(cell.styleIndex)
+        val fontSize = style?.fontSizePt ?: 11f
+        val linePx = (fontSize * 1.45f).roundToInt().coerceAtLeast(18)
+        val colWidth = sheet.colWidthsPx[c] ?: sheet.defaultColWidthPx
+        val explicitLines = cell.displayText.split('\n')
+        var totalLines = 0
+        for (line in explicitLines) {
+          if (style?.wrapText == true && colWidth > 24) {
+            val charsPerLine = ((colWidth - 14) / (fontSize * 0.62f)).toInt().coerceAtLeast(4)
+            totalLines += ((line.length - 1).coerceAtLeast(0) / charsPerLine) + 1
+          } else {
+            totalLines += 1
+          }
+        }
+        val needed = (totalLines * linePx + 8).coerceIn(22, 260)
+        if (needed > bestHeight) bestHeight = needed
+      }
+      nextHeights[r] = bestHeight
+    }
+    return replaceSheet(workbook, sheetIndex, sheet.copy(rowHeightsPx = nextHeights))
+  }
+
+  private fun computeAutoFitColWidthPx(
+    sheet: XlsxWorksheet,
+    styles: List<XlsxCellStyle>,
+    col: Int,
+  ): Int {
+    val multiColMergeStarts = sheet.merges
+      .filter { it.colSpan > 1 && it.startCol == col }
+      .map { it.startRow }
+      .toSet()
+
+    var maxWidthPx = 68f
+    for ((r, rowMap) in sheet.cellsByRow) {
+      if (r in multiColMergeStarts) continue
+      val cell = rowMap[col] ?: continue
+      val text = cell.displayText
+      if (text.isBlank()) continue
+      val style = styles.getOrNull(cell.styleIndex)
+      val fontSize = style?.fontSizePt ?: 11f
+      val boldBoost = if (style?.isBold == true) 1.08f else 1.0f
+      val indentPx = (style?.indentLevel ?: 0) * 12f
+      val longestLine = text.split('\n').maxOfOrNull { it.length } ?: text.length
+      val est = longestLine * (fontSize * 0.72f) * boldBoost + 26f + indentPx
+      if (est > maxWidthPx) maxWidthPx = est
+    }
+    return maxWidthPx.roundToInt().coerceIn(56, 460)
+  }
+
+  /**
+   * AutoSum helper: inspects contiguous numeric cells immediately above (or to the left if above is empty)
+   * and returns an Excel formula like "=SUM(D2:D6)" or "=AVERAGE(B2:E2)".
+   */
+  fun buildAutoSumFormula(
+    sheet: XlsxWorksheet,
+    row: Int,
+    col: Int,
+    funcName: String = "SUM",
+  ): String {
+    val fn = funcName.uppercase(Locale.US)
+    val colLetter = XlsxPcParser.colIndexToLetters(col)
+
+    // 1. Scan upward for contiguous numeric block
+    var topRow = row - 1
+    while (topRow >= 0) {
+      val cell = sheet.cellsByRow[topRow]?.get(col)
+      val isNum = cell != null && (cell.isNumeric || cell.displayText.replace(",", "").toDoubleOrNull() != null)
+      if (isNum) topRow-- else break
+    }
+    if (topRow < row - 1) {
+      val startR = topRow + 2 // 1-based
+      val endR = row // 1-based of row-1
+      return "=$fn($colLetter$startR:$colLetter$endR)"
+    }
+
+    // 2. Scan leftward for contiguous numeric block
+    var leftCol = col - 1
+    while (leftCol >= 0) {
+      val cell = sheet.cellsByRow[row]?.get(leftCol)
+      val isNum = cell != null && (cell.isNumeric || cell.displayText.replace(",", "").toDoubleOrNull() != null)
+      if (isNum) leftCol-- else break
+    }
+    if (leftCol < col - 1) {
+      val startC = XlsxPcParser.colIndexToLetters(leftCol + 1)
+      val endC = XlsxPcParser.colIndexToLetters(col - 1)
+      return "=$fn($startC${row + 1}:$endC${row + 1})"
+    }
+
+    // Fallback: open template
+    return "=$fn()"
+  }
+
+  /**
+   * Fill Down: copies top row of [range] downward into remaining rows of [range].
+   * - Shifts relative cell references in formulas automatically (e.g. =B2+C2 -> =B3+C3).
+   * - If top 2 rows in a column are numeric, extrapolates arithmetic series (e.g. 1, 2 -> 3, 4, 5).
+   */
+  fun fillDown(
+    workbook: XlsxWorkbookDocument,
+    sheetIndex: Int,
+    range: XlsxRange,
+  ): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices || range.maxRow <= range.minRow) return workbook
+    val sheet = workbook.sheets[sheetIndex]
+    val nextCellsByRow = copyCellsMap(sheet.cellsByRow)
+
+    for (c in range.minCol..range.maxCol) {
+      val srcCell = sheet.cellsByRow[range.minRow]?.get(c) ?: continue
+      val secondCell = if (range.maxRow >= range.minRow + 1) sheet.cellsByRow[range.minRow + 1]?.get(c) else null
+      val step: BigDecimal? = if (
+        srcCell.formula == null && secondCell?.formula == null &&
+        srcCell.isNumeric && secondCell?.isNumeric == true &&
+        range.maxRow >= range.minRow + 2
+      ) {
+        val n1 = XlsxNumberFormatter.parseExactBigDecimalOrNull(srcCell.rawValue)
+        val n2 = XlsxNumberFormatter.parseExactBigDecimalOrNull(secondCell.rawValue)
+        if (n1 != null && n2 != null) n2.subtract(n1) else null
+      } else null
+
+      val startR = if (step != null) range.minRow + 2 else range.minRow + 1
+      val baseNum = if (step != null) XlsxNumberFormatter.parseExactBigDecimalOrNull(srcCell.rawValue) else null
+      val style = workbook.styles.getOrNull(srcCell.styleIndex)
+
+      for (r in startR..range.maxRow) {
+        val dr = r - range.minRow
+        val addr = "${XlsxPcParser.colIndexToLetters(c)}${r + 1}"
+        val rowMap = nextCellsByRow.getOrPut(r) { HashMap() }
+        if (srcCell.formula != null) {
+          rowMap[c] = srcCell.copy(
+            row = r,
+            col = c,
+            address = addr,
+            formula = shiftRelativeFormula(srcCell.formula, rowDelta = dr, colDelta = 0),
+          )
+        } else if (step != null && baseNum != null) {
+          val nextVal = baseNum.add(step.multiply(BigDecimal(dr))).stripTrailingZeros().toPlainString()
+          val disp = XlsxNumberFormatter.formatNumericCell(nextVal, style?.numFmtId ?: 0, style?.formatCode, workbook.isDate1904)
+          rowMap[c] = srcCell.copy(row = r, col = c, address = addr, rawValue = nextVal, displayText = disp, isNumeric = true)
+        } else {
+          rowMap[c] = srcCell.copy(row = r, col = c, address = addr)
+        }
+      }
+    }
+
+    val updated = sheet.copy(cellsByRow = nextCellsByRow)
+    return replaceSheet(workbook, sheetIndex, recalculateSheet(updated, workbook.styles, workbook.isDate1904))
+  }
+
+  /**
+   * Fill Right: copies left column of [range] rightward into remaining columns of [range],
+   * shifting relative formulas and extrapolating numeric series.
+   */
+  fun fillRight(
+    workbook: XlsxWorkbookDocument,
+    sheetIndex: Int,
+    range: XlsxRange,
+  ): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices || range.maxCol <= range.minCol) return workbook
+    val sheet = workbook.sheets[sheetIndex]
+    val nextCellsByRow = copyCellsMap(sheet.cellsByRow)
+
+    for (r in range.minRow..range.maxRow) {
+      val srcCell = sheet.cellsByRow[r]?.get(range.minCol) ?: continue
+      val secondCell = if (range.maxCol >= range.minCol + 1) sheet.cellsByRow[r]?.get(range.minCol + 1) else null
+      val step: BigDecimal? = if (
+        srcCell.formula == null && secondCell?.formula == null &&
+        srcCell.isNumeric && secondCell?.isNumeric == true &&
+        range.maxCol >= range.minCol + 2
+      ) {
+        val n1 = XlsxNumberFormatter.parseExactBigDecimalOrNull(srcCell.rawValue)
+        val n2 = XlsxNumberFormatter.parseExactBigDecimalOrNull(secondCell.rawValue)
+        if (n1 != null && n2 != null) n2.subtract(n1) else null
+      } else null
+
+      val startC = if (step != null) range.minCol + 2 else range.minCol + 1
+      val baseNum = if (step != null) XlsxNumberFormatter.parseExactBigDecimalOrNull(srcCell.rawValue) else null
+      val style = workbook.styles.getOrNull(srcCell.styleIndex)
+      val rowMap = nextCellsByRow.getOrPut(r) { HashMap() }
+
+      for (c in startC..range.maxCol) {
+        val dc = c - range.minCol
+        val addr = "${XlsxPcParser.colIndexToLetters(c)}${r + 1}"
+        if (srcCell.formula != null) {
+          rowMap[c] = srcCell.copy(
+            row = r,
+            col = c,
+            address = addr,
+            formula = shiftRelativeFormula(srcCell.formula, rowDelta = 0, colDelta = dc),
+          )
+        } else if (step != null && baseNum != null) {
+          val nextVal = baseNum.add(step.multiply(BigDecimal(dc))).stripTrailingZeros().toPlainString()
+          val disp = XlsxNumberFormatter.formatNumericCell(nextVal, style?.numFmtId ?: 0, style?.formatCode, workbook.isDate1904)
+          rowMap[c] = srcCell.copy(row = r, col = c, address = addr, rawValue = nextVal, displayText = disp, isNumeric = true)
+        } else {
+          rowMap[c] = srcCell.copy(row = r, col = c, address = addr)
+        }
+      }
+    }
+
+    val updated = sheet.copy(cellsByRow = nextCellsByRow)
+    return replaceSheet(workbook, sheetIndex, recalculateSheet(updated, workbook.styles, workbook.isDate1904))
   }
 
   fun setFreezePanes(
@@ -777,13 +1259,53 @@ object XlsxEditEngine {
     val newSheet = XlsxWorksheet(
       name = base,
       sheetIndex = newIdx,
-      rowCount = 30,
-      colCount = 12,
+      rowCount = XlsxPcParser.MIN_PC_GRID_ROWS,
+      colCount = XlsxPcParser.MIN_PC_GRID_COLS,
       frozenRows = 0,
       frozenCols = 0,
-      xmlEntryPath = null, // Signals SurgicalWriter to create a brand-new sheet XML entry
+      defaultColWidthPx = 76,
+      xmlEntryPath = null,
     )
     return workbook.copy(sheets = workbook.sheets + newSheet) to newIdx
+  }
+
+  fun duplicateSheet(workbook: XlsxWorkbookDocument, sheetIndex: Int): Pair<XlsxWorkbookDocument, Int> {
+    if (sheetIndex !in workbook.sheets.indices) return workbook to sheetIndex
+    val source = workbook.sheets[sheetIndex]
+    val existingNames = workbook.sheets.map { it.name.lowercase(Locale.getDefault()) }.toSet()
+    var suffix = 2
+    var candidate = "${source.name} ($suffix)".take(31)
+    while (candidate.lowercase(Locale.getDefault()) in existingNames) {
+      suffix++
+      candidate = "${source.name} ($suffix)".take(31)
+    }
+    val copiedCells = copyCellsMap(source.cellsByRow)
+    val dup = source.copy(
+      name = candidate,
+      sheetIndex = workbook.sheets.size,
+      cellsByRow = copiedCells,
+      xmlEntryPath = null, // New sheet XML generated by SurgicalWriter
+    )
+    val nextSheets = workbook.sheets.toMutableList().apply { add(sheetIndex + 1, dup) }
+      .mapIndexed { idx, ws -> ws.copy(sheetIndex = idx) }
+    return workbook.copy(sheets = nextSheets) to (sheetIndex + 1)
+  }
+
+  fun deleteSheet(workbook: XlsxWorkbookDocument, sheetIndex: Int): Pair<XlsxWorkbookDocument, Int> {
+    if (workbook.sheets.size <= 1 || sheetIndex !in workbook.sheets.indices) return workbook to sheetIndex
+    val nextSheets = workbook.sheets.filterIndexed { idx, _ -> idx != sheetIndex }
+      .mapIndexed { idx, ws -> ws.copy(sheetIndex = idx) }
+    val nextIdx = sheetIndex.coerceAtMost(nextSheets.lastIndex)
+    return workbook.copy(sheets = nextSheets) to nextIdx
+  }
+
+  fun setSheetTabColor(
+    workbook: XlsxWorkbookDocument,
+    sheetIndex: Int,
+    colorHex: String?,
+  ): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices) return workbook
+    return replaceSheet(workbook, sheetIndex, workbook.sheets[sheetIndex].copy(tabColorHex = colorHex))
   }
 
   fun renameSheet(
@@ -798,7 +1320,7 @@ object XlsxEditEngine {
     return replaceSheet(workbook, sheetIndex, updated)
   }
 
-  // ---- Internal Helpers & Formula Engine ----
+  // ---- Internal Helpers ----
 
   private fun resolveOrAppendStyle(styles: MutableList<XlsxCellStyle>, candidate: XlsxCellStyle): Int {
     val existingIdx = styles.indexOf(candidate)
@@ -823,6 +1345,24 @@ object XlsxEditEngine {
     return out
   }
 
+  fun shiftRelativeFormula(formula: String, rowDelta: Int, colDelta: Int): String {
+    if (rowDelta == 0 && colDelta == 0) return formula
+    return cellRefRegex.replace(formula) { match ->
+      val colStr = match.groupValues[1]
+      val rowNum = match.groupValues[2].toIntOrNull() ?: return@replace match.value
+      val full = match.value
+      val absCol = full.startsWith("$")
+      val absRow = full.contains(Regex("""\$\d+$"""))
+      val cIdx = XlsxFormulaEngine.colLettersToIndex(colStr)
+      val rIdx = (rowNum - 1).coerceAtLeast(0)
+      val nextC = if (absCol) cIdx else (cIdx + colDelta).coerceAtLeast(0)
+      val nextR = if (absRow) rIdx else (rIdx + rowDelta).coerceAtLeast(0)
+      val colPrefix = if (absCol) "$" else ""
+      val rowPrefix = if (absRow) "$" else ""
+      "$colPrefix${XlsxPcParser.colIndexToLetters(nextC)}$rowPrefix${nextR + 1}"
+    }
+  }
+
   private fun shiftFormulaRefs(
     formula: String,
     rowDelta: Int,
@@ -836,7 +1376,7 @@ object XlsxEditEngine {
       val full = match.value
       val absCol = full.startsWith("$")
       val absRow = full.contains(Regex("""\$\d+$"""))
-      val cIdx = colLettersToIndex(colStr)
+      val cIdx = XlsxFormulaEngine.colLettersToIndex(colStr)
       val rIdx = (rowNum - 1).coerceAtLeast(0)
       val nextC = if (cIdx >= fromCol) (cIdx + colDelta).coerceAtLeast(0) else cIdx
       val nextR = if (rIdx >= fromRow) (rIdx + rowDelta).coerceAtLeast(0) else rIdx
@@ -847,439 +1387,4 @@ object XlsxEditEngine {
   }
 
   private fun cellKey(row: Int, col: Int): Long = (row.toLong() shl 32) or (col.toLong() and 0xFFFFFFFFL)
-
-  private fun colLettersToIndex(letters: String): Int {
-    var col = 0
-    for (ch in letters.uppercase(Locale.US)) {
-      col = col * 26 + (ch - 'A' + 1)
-    }
-    return (col - 1).coerceAtLeast(0)
-  }
-
-  private fun evaluateExpression(
-    expr: String,
-    visited: Set<Long>,
-    evalCell: (Int, Int, Set<Long>) -> String,
-  ): String {
-    val trimmed = expr.trim()
-    if (trimmed.isEmpty()) return ""
-    val upper = trimmed.uppercase(Locale.US)
-
-    return runCatching {
-      when {
-        upper == "TODAY()" -> SimpleDateFormat("dd/MM/yyyy", Locale.US).format(Date())
-        upper == "NOW()" -> SimpleDateFormat("dd/MM/yyyy HH:mm", Locale.US).format(Date())
-
-        upper.startsWith("SUM(") && upper.endsWith(")") -> {
-          val nums = extractRangeNumbers(trimmed.substring(4, trimmed.length - 1), visited, evalCell)
-          formatDoubleClean(nums.sum())
-        }
-        upper.startsWith("AVERAGE(") && upper.endsWith(")") -> {
-          val nums = extractRangeNumbers(trimmed.substring(8, trimmed.length - 1), visited, evalCell)
-          if (nums.isEmpty()) "#DIV/0!" else formatDoubleClean(nums.average())
-        }
-        upper.startsWith("AVG(") && upper.endsWith(")") -> {
-          val nums = extractRangeNumbers(trimmed.substring(4, trimmed.length - 1), visited, evalCell)
-          if (nums.isEmpty()) "#DIV/0!" else formatDoubleClean(nums.average())
-        }
-        upper.startsWith("COUNT(") && upper.endsWith(")") -> {
-          extractRangeNumbers(trimmed.substring(6, trimmed.length - 1), visited, evalCell).size.toString()
-        }
-        upper.startsWith("COUNTA(") && upper.endsWith(")") -> {
-          extractRangeStrings(trimmed.substring(7, trimmed.length - 1), visited, evalCell).count { it.isNotBlank() }.toString()
-        }
-        upper.startsWith("MIN(") && upper.endsWith(")") -> {
-          val nums = extractRangeNumbers(trimmed.substring(4, trimmed.length - 1), visited, evalCell)
-          if (nums.isEmpty()) "0" else formatDoubleClean(nums.min())
-        }
-        upper.startsWith("MAX(") && upper.endsWith(")") -> {
-          val nums = extractRangeNumbers(trimmed.substring(4, trimmed.length - 1), visited, evalCell)
-          if (nums.isEmpty()) "0" else formatDoubleClean(nums.max())
-        }
-        upper.startsWith("ROUND(") && upper.endsWith(")") -> {
-          val parts = splitTopLevelArgs(trimmed.substring(6, trimmed.length - 1))
-          val v = resolveNumericArg(parts.getOrNull(0).orEmpty(), visited, evalCell)
-          val digits = parts.getOrNull(1)?.trim()?.toIntOrNull()?.coerceIn(0, 8) ?: 0
-          if (v.isNaN() || v.isInfinite()) "#DIV/0!"
-          else BigDecimal.valueOf(v).setScale(digits, RoundingMode.HALF_UP).stripTrailingZeros().toPlainString()
-        }
-        upper.startsWith("ABS(") && upper.endsWith(")") -> {
-          val v = resolveNumericArg(trimmed.substring(4, trimmed.length - 1), visited, evalCell)
-          if (v.isNaN() || v.isInfinite()) "#ERR!" else formatDoubleClean(abs(v))
-        }
-        upper.startsWith("SQRT(") && upper.endsWith(")") -> {
-          val v = resolveNumericArg(trimmed.substring(5, trimmed.length - 1), visited, evalCell)
-          if (v < 0.0) "#NUM!" else formatDoubleClean(sqrt(v))
-        }
-        upper.startsWith("INT(") && upper.endsWith(")") -> {
-          val v = resolveNumericArg(trimmed.substring(4, trimmed.length - 1), visited, evalCell)
-          formatDoubleClean(floor(v))
-        }
-        upper.startsWith("POWER(") && upper.endsWith(")") -> {
-          val parts = splitTopLevelArgs(trimmed.substring(6, trimmed.length - 1))
-          val b = resolveNumericArg(parts.getOrNull(0).orEmpty(), visited, evalCell)
-          val e = resolveNumericArg(parts.getOrNull(1).orEmpty(), visited, evalCell)
-          formatDoubleClean(b.pow(e))
-        }
-        upper.startsWith("MOD(") && upper.endsWith(")") -> {
-          val parts = splitTopLevelArgs(trimmed.substring(4, trimmed.length - 1))
-          val a = resolveNumericArg(parts.getOrNull(0).orEmpty(), visited, evalCell)
-          val b = resolveNumericArg(parts.getOrNull(1).orEmpty(), visited, evalCell)
-          if (b == 0.0) "#DIV/0!" else formatDoubleClean(a % b)
-        }
-        upper.startsWith("IF(") && upper.endsWith(")") -> {
-          val parts = splitTopLevelArgs(trimmed.substring(3, trimmed.length - 1))
-          if (parts.size < 2) "#ERR!"
-          else {
-            val ok = evaluateCondition(parts[0], visited, evalCell)
-            val chosen = if (ok) parts[1] else parts.getOrElse(2) { "FALSE" }
-            if (chosen.startsWith("\"") && chosen.endsWith("\"") && chosen.length >= 2) {
-              chosen.substring(1, chosen.length - 1)
-            } else {
-              evaluateExpression(chosen, visited, evalCell)
-            }
-          }
-        }
-        upper.startsWith("CONCAT(") && upper.endsWith(")") -> {
-          splitTopLevelArgs(trimmed.substring(7, trimmed.length - 1))
-            .joinToString("") { resolveConcatArg(it, visited, evalCell) }
-        }
-        upper.startsWith("CONCATENATE(") && upper.endsWith(")") -> {
-          splitTopLevelArgs(trimmed.substring(12, trimmed.length - 1))
-            .joinToString("") { resolveConcatArg(it, visited, evalCell) }
-        }
-        upper.startsWith("UPPER(") && upper.endsWith(")") -> {
-          resolveStringArg(trimmed.substring(6, trimmed.length - 1), visited, evalCell).uppercase(Locale.getDefault())
-        }
-        upper.startsWith("LOWER(") && upper.endsWith(")") -> {
-          resolveStringArg(trimmed.substring(6, trimmed.length - 1), visited, evalCell).lowercase(Locale.getDefault())
-        }
-        upper.startsWith("TRIM(") && upper.endsWith(")") -> {
-          resolveStringArg(trimmed.substring(5, trimmed.length - 1), visited, evalCell).trim()
-        }
-        upper.startsWith("LEN(") && upper.endsWith(")") -> {
-          resolveStringArg(trimmed.substring(4, trimmed.length - 1), visited, evalCell).length.toString()
-        }
-        upper.startsWith("LEFT(") && upper.endsWith(")") -> {
-          val parts = splitTopLevelArgs(trimmed.substring(5, trimmed.length - 1))
-          val s = resolveStringArg(parts.getOrNull(0).orEmpty(), visited, evalCell)
-          val n = resolveNumericArg(parts.getOrNull(1) ?: "1", visited, evalCell).toInt().coerceAtLeast(0)
-          s.take(n)
-        }
-        upper.startsWith("RIGHT(") && upper.endsWith(")") -> {
-          val parts = splitTopLevelArgs(trimmed.substring(6, trimmed.length - 1))
-          val s = resolveStringArg(parts.getOrNull(0).orEmpty(), visited, evalCell)
-          val n = resolveNumericArg(parts.getOrNull(1) ?: "1", visited, evalCell).toInt().coerceAtLeast(0)
-          s.takeLast(n)
-        }
-        trimmed.startsWith("\"") && trimmed.endsWith("\"") && trimmed.length >= 2 -> {
-          trimmed.substring(1, trimmed.length - 1)
-        }
-        cellRefRegex.matchEntire(trimmed) != null -> {
-          val m = cellRefRegex.matchEntire(trimmed)!!
-          val c = colLettersToIndex(m.groupValues[1])
-          val r = (m.groupValues[2].toIntOrNull() ?: 1) - 1
-          evalCell(r, c, visited)
-        }
-        else -> {
-          // Support nested function calls inside arithmetic (e.g. =SUM(A1:A5)*2 + ROUND(B1, 1))
-          val fnRegex = Regex("""([A-Za-z_][A-Za-z0-9_]*)\(([^()]*)\)""")
-          var expanded = trimmed
-          var guard = 0
-          var nestedError: String? = null
-          while (nestedError == null && fnRegex.containsMatchIn(expanded) && guard++ < 16) {
-            expanded = fnRegex.replace(expanded) { m ->
-              val res = evaluateExpression(m.value, visited, evalCell)
-              if (res.startsWith("#")) {
-                nestedError = res
-                "0"
-              } else {
-                res.toDoubleOrNull()?.toString() ?: "0"
-              }
-            }
-          }
-          if (nestedError != null) {
-            nestedError!!
-          } else {
-            var propagatedError: String? = null
-            val resolved = cellRefRegex.replace(expanded) { match ->
-              val targetCol = colLettersToIndex(match.groupValues[1])
-              val targetRow = (match.groupValues[2].toIntOrNull() ?: 1) - 1
-              val v = evalCell(targetRow, targetCol, visited)
-              if (v.startsWith("#")) {
-                propagatedError = v
-                "0"
-              } else {
-                v.replace(",", "").toDoubleOrNull()?.toString() ?: "0"
-              }
-            }
-            if (propagatedError != null) {
-              propagatedError!!
-            } else {
-              val parser = StrictArithmeticParser(resolved.replace(" ", ""))
-              val value = parser.parseAll()
-              if (value.isNaN() || value.isInfinite()) "#DIV/0!" else formatDoubleClean(value)
-            }
-          }
-        }
-      }
-    }.getOrDefault("#ERR!")
-  }
-
-  private fun resolveConcatArg(
-    arg: String,
-    visited: Set<Long>,
-    evalCell: (Int, Int, Set<Long>) -> String,
-  ): String {
-    val t = arg.trim()
-    val rangeM = rangeRegex.matchEntire(t)
-    if (rangeM != null) {
-      val c1 = colLettersToIndex(rangeM.groupValues[1])
-      val r1 = (rangeM.groupValues[2].toIntOrNull() ?: 1) - 1
-      val c2 = colLettersToIndex(rangeM.groupValues[3])
-      val r2 = (rangeM.groupValues[4].toIntOrNull() ?: 1) - 1
-      val sb = StringBuilder()
-      for (r in minOf(r1, r2)..maxOf(r1, r2)) {
-        for (c in minOf(c1, c2)..maxOf(c1, c2)) {
-          sb.append(evalCell(r, c, visited))
-        }
-      }
-      return sb.toString()
-    }
-    return resolveStringArg(t, visited, evalCell)
-  }
-
-  private fun resolveStringArg(
-    arg: String,
-    visited: Set<Long>,
-    evalCell: (Int, Int, Set<Long>) -> String,
-  ): String {
-    val t = arg.trim()
-    if (t.startsWith("\"") && t.endsWith("\"") && t.length >= 2) {
-      return t.substring(1, t.length - 1)
-    }
-    val singleM = cellRefRegex.matchEntire(t)
-    if (singleM != null) {
-      val c = colLettersToIndex(singleM.groupValues[1])
-      val r = (singleM.groupValues[2].toIntOrNull() ?: 1) - 1
-      return evalCell(r, c, visited)
-    }
-    if (t.contains("(")) {
-      return evaluateExpression(t, visited, evalCell)
-    }
-    return t.trim('"')
-  }
-
-  private fun resolveNumericArg(
-    arg: String,
-    visited: Set<Long>,
-    evalCell: (Int, Int, Set<Long>) -> String,
-  ): Double {
-    val evaluated = evaluateExpression(arg.trim(), visited, evalCell)
-    return evaluated.replace(",", "").toDoubleOrNull() ?: Double.NaN
-  }
-
-  private fun extractRangeNumbers(
-    arg: String,
-    visited: Set<Long>,
-    evalCell: (Int, Int, Set<Long>) -> String,
-  ): List<Double> {
-    val nums = mutableListOf<Double>()
-    for (part in splitTopLevelArgs(arg)) {
-      val rangeM = rangeRegex.matchEntire(part)
-      if (rangeM != null) {
-        val c1 = colLettersToIndex(rangeM.groupValues[1])
-        val r1 = (rangeM.groupValues[2].toIntOrNull() ?: 1) - 1
-        val c2 = colLettersToIndex(rangeM.groupValues[3])
-        val r2 = (rangeM.groupValues[4].toIntOrNull() ?: 1) - 1
-        for (r in minOf(r1, r2)..maxOf(r1, r2)) {
-          for (c in minOf(c1, c2)..maxOf(c1, c2)) {
-            evalCell(r, c, visited).replace(",", "").toDoubleOrNull()?.let { nums.add(it) }
-          }
-        }
-      } else {
-        val evaluated = evaluateExpression(part, visited, evalCell)
-        evaluated.replace(",", "").toDoubleOrNull()?.let { nums.add(it) }
-      }
-    }
-    return nums
-  }
-
-  private fun extractRangeStrings(
-    arg: String,
-    visited: Set<Long>,
-    evalCell: (Int, Int, Set<Long>) -> String,
-  ): List<String> {
-    val vals = mutableListOf<String>()
-    for (part in splitTopLevelArgs(arg)) {
-      val rangeM = rangeRegex.matchEntire(part)
-      if (rangeM != null) {
-        val c1 = colLettersToIndex(rangeM.groupValues[1])
-        val r1 = (rangeM.groupValues[2].toIntOrNull() ?: 1) - 1
-        val c2 = colLettersToIndex(rangeM.groupValues[3])
-        val r2 = (rangeM.groupValues[4].toIntOrNull() ?: 1) - 1
-        for (r in minOf(r1, r2)..maxOf(r1, r2)) {
-          for (c in minOf(c1, c2)..maxOf(c1, c2)) {
-            vals.add(evalCell(r, c, visited))
-          }
-        }
-      } else {
-        vals.add(resolveStringArg(part, visited, evalCell))
-      }
-    }
-    return vals
-  }
-
-  private fun evaluateCondition(
-    cond: String,
-    visited: Set<Long>,
-    evalCell: (Int, Int, Set<Long>) -> String,
-  ): Boolean {
-    val ops = listOf(">=", "<=", "<>", "!=", "=", ">", "<")
-    val op = ops.firstOrNull { cond.contains(it) } ?: return false
-    val sides = cond.split(op, limit = 2)
-    if (sides.size < 2) return false
-    val leftRaw = sides[0].trim()
-    val rightRaw = sides[1].trim()
-    val leftStr = evaluateExpression(leftRaw, visited, evalCell)
-    val rightStr = evaluateExpression(rightRaw, visited, evalCell)
-    val leftNum = if (leftRaw.startsWith("\"")) null else leftStr.replace(",", "").toDoubleOrNull()
-    val rightNum = if (rightRaw.startsWith("\"")) null else rightStr.replace(",", "").toDoubleOrNull()
-
-    return if (leftNum != null && rightNum != null) {
-      when (op) {
-        ">=" -> leftNum >= rightNum
-        "<=" -> leftNum <= rightNum
-        "<>", "!=" -> leftNum != rightNum
-        "=" -> leftNum == rightNum
-        ">" -> leftNum > rightNum
-        "<" -> leftNum < rightNum
-        else -> false
-      }
-    } else {
-      when (op) {
-        "=" -> leftStr.equals(rightStr, ignoreCase = true)
-        "<>", "!=" -> !leftStr.equals(rightStr, ignoreCase = true)
-        else -> false
-      }
-    }
-  }
-
-  private fun splitTopLevelArgs(inner: String): List<String> {
-    val result = mutableListOf<String>()
-    val cur = StringBuilder()
-    var depth = 0
-    var inQuotes = false
-    for (ch in inner) {
-      when {
-        ch == '"' -> {
-          inQuotes = !inQuotes
-          cur.append(ch)
-        }
-        ch == '(' && !inQuotes -> {
-          depth++
-          cur.append(ch)
-        }
-        ch == ')' && !inQuotes -> {
-          depth = (depth - 1).coerceAtLeast(0)
-          cur.append(ch)
-        }
-        (ch == ',' || ch == ';') && depth == 0 && !inQuotes -> {
-          result.add(cur.toString().trim())
-          cur.setLength(0)
-        }
-        else -> cur.append(ch)
-      }
-    }
-    if (cur.isNotEmpty()) result.add(cur.toString().trim())
-    return result
-  }
-
-  private fun formatDoubleClean(value: Double): String {
-    if (value.isNaN() || value.isInfinite()) return "#DIV/0!"
-    val bd = BigDecimal.valueOf(value).stripTrailingZeros()
-    val plain = bd.toPlainString()
-    return if (plain == "-0") "0" else plain
-  }
-
-  private class StrictArithmeticParser(private val clean: String) {
-    private var pos = 0
-
-    fun parseAll(): Double {
-      if (clean.isEmpty()) throw IllegalArgumentException("Empty expression")
-      val result = parseExpression()
-      if (pos != clean.length) throw IllegalArgumentException("Unexpected trailing token")
-      return result
-    }
-
-    private fun parseExpression(): Double {
-      var x = parseTerm()
-      while (pos < clean.length) {
-        when (clean[pos]) {
-          '+' -> {
-            pos++
-            x += parseTerm()
-          }
-          '-' -> {
-            pos++
-            x -= parseTerm()
-          }
-          else -> return x
-        }
-      }
-      return x
-    }
-
-    private fun parseTerm(): Double {
-      var x = parsePower()
-      while (pos < clean.length) {
-        when (clean[pos]) {
-          '*' -> {
-            pos++
-            x *= parsePower()
-          }
-          '/' -> {
-            pos++
-            val d = parsePower()
-            x = if (d == 0.0) Double.NaN else x / d
-          }
-          else -> return x
-        }
-      }
-      return x
-    }
-
-    private fun parsePower(): Double {
-      var x = parseFactor()
-      while (pos < clean.length && clean[pos] == '^') {
-        pos++
-        x = x.pow(parseFactor())
-      }
-      return x
-    }
-
-    private fun parseFactor(): Double {
-      if (pos < clean.length && clean[pos] == '+') {
-        pos++
-        return parseFactor()
-      }
-      if (pos < clean.length && clean[pos] == '-') {
-        pos++
-        return -parseFactor()
-      }
-      if (pos < clean.length && clean[pos] == '(') {
-        pos++
-        val x = parseExpression()
-        if (pos >= clean.length || clean[pos] != ')') throw IllegalArgumentException("Missing ')'")
-        pos++
-        return x
-      }
-      val start = pos
-      while (pos < clean.length && (clean[pos].isDigit() || clean[pos] == '.')) {
-        pos++
-      }
-      if (start == pos) throw IllegalArgumentException("Expected number")
-      return clean.substring(start, pos).toDouble()
-    }
-  }
 }

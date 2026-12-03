@@ -174,10 +174,10 @@ class EduOfficeViewModel(
     val prefs = values[3] as AppPreferences
     val authTuple = values[4] as AuthUiTuple
     @Suppress("UNCHECKED_CAST")
-    val sysTriple = values[5] as Triple<String?, AppUpdateUiState, List<XlsxWorkSessionSummary>>
-    val downloadingId = sysTriple.first
-    val update = sysTriple.second
-    val sessions = sysTriple.third
+    val sysTuple = values[5] as Triple<String?, AppUpdateUiState, List<XlsxWorkSessionSummary>>
+    val downloadingId = sysTuple.first
+    val update = sysTuple.second
+    val sessions = sysTuple.third
 
     val resolvedAccount = if (userExplicitlySignedOut) {
       null

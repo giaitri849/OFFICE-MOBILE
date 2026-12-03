@@ -15,26 +15,34 @@ import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.ScrollState
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.combinedClickable
+import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectVerticalDragGestures
 import androidx.compose.foundation.horizontalScroll
+import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
@@ -53,7 +61,9 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -77,6 +87,7 @@ import java.io.ByteArrayInputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicReference
+import kotlin.math.roundToInt
 
 private const val XLSX_LOCAL_PAGE_URL = "${XlsxPcHtmlRenderer.LOCAL_BASE_URL}sheet.html"
 
@@ -84,6 +95,13 @@ private class XlsxJsBridge(
   private val onCellSelectedCb: (address: String, formula: String, displayText: String) -> Unit,
   private val onRangeSelectedCb: (XlsxRange) -> Unit,
   private val onCellEditedCb: (row: Int, col: Int, newValue: String) -> Unit,
+  private val onFormulaRefPickedCb: (ref: String) -> Unit,
+  private val onColumnResizedCb: (col: Int, widthPx: Int) -> Unit,
+  private val onRowResizedCb: (row: Int, heightPx: Int) -> Unit,
+  private val onColumnAutoFitCb: (col: Int) -> Unit,
+  private val onAutoFilterClickCb: (col: Int) -> Unit,
+  private val onExpandRowsCb: () -> Unit,
+  private val onExpandColsCb: () -> Unit,
   private val onScrollChangedCb: (x: Int, y: Int) -> Unit,
   private val onZoomChangedCb: (Float) -> Unit,
   private val onLoadMoreRowsCb: () -> Unit,
@@ -104,6 +122,41 @@ private class XlsxJsBridge(
   @JavascriptInterface
   fun onCellEdited(row: Int, col: Int, newValue: String) {
     mainHandler.post { onCellEditedCb(row, col, newValue) }
+  }
+
+  @JavascriptInterface
+  fun onFormulaRefPicked(ref: String) {
+    mainHandler.post { onFormulaRefPickedCb(ref) }
+  }
+
+  @JavascriptInterface
+  fun onColumnResized(col: Int, widthPx: Int) {
+    mainHandler.post { onColumnResizedCb(col, widthPx) }
+  }
+
+  @JavascriptInterface
+  fun onRowResized(row: Int, heightPx: Int) {
+    mainHandler.post { onRowResizedCb(row, heightPx) }
+  }
+
+  @JavascriptInterface
+  fun onColumnAutoFit(col: Int) {
+    mainHandler.post { onColumnAutoFitCb(col) }
+  }
+
+  @JavascriptInterface
+  fun onAutoFilterClick(col: Int) {
+    mainHandler.post { onAutoFilterClickCb(col) }
+  }
+
+  @JavascriptInterface
+  fun onExpandRows() {
+    mainHandler.post { onExpandRowsCb() }
+  }
+
+  @JavascriptInterface
+  fun onExpandCols() {
+    mainHandler.post { onExpandColsCb() }
   }
 
   @JavascriptInterface
@@ -128,11 +181,12 @@ private class XlsxJsBridge(
 }
 
 /**
- * 100% offline Android WebView grid stage for PC-layout Excel (.xlsx) viewing & editing.
- * - Toggling [isEditMode] switches smoothly in-place without reloading or losing scroll position.
- * - Supports inline cell editing, multi-cell range selection, and scroll preservation across edits.
- * - Automatically falls back to the full-parity native Jetpack Compose PC grid on virtualized
- *   emulators or after any Chromium renderer crash.
+ * 100% offline Android WebView + Native Compose fallback PC Excel stage.
+ * Both WebView and Native Compose modes offer full parity:
+ * - Minimum 26x100 PC grid canvas + edge +50 rows / +10 cols expansion
+ * - Drag-resize column/row headers + double-tap column AutoFit
+ * - AutoFilter dropdown arrows on header cells
+ * - Gridlines, Headings, Show Formulas, and Formula Ref Picking modes
  */
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
@@ -148,6 +202,10 @@ fun XlsxPcWebViewStage(
   zoomCommandSignal: Int = 0,
   resetZoomSignal: Int = 0,
   isEditMode: Boolean = false,
+  showGridlines: Boolean = true,
+  showHeadings: Boolean = true,
+  showFormulas: Boolean = false,
+  formulaPickMode: Boolean = false,
   selectionRange: XlsxRange = XlsxRange(0, 0, 0, 0),
   rangeSelectMode: Boolean = false,
   initialScrollX: Int = 0,
@@ -156,6 +214,13 @@ fun XlsxPcWebViewStage(
   onCellSelected: (address: String, formula: String, displayText: String) -> Unit,
   onRangeSelected: (XlsxRange) -> Unit = {},
   onCellEdited: (row: Int, col: Int, newValue: String) -> Unit = { _, _, _ -> },
+  onFormulaRefPicked: (ref: String) -> Unit = {},
+  onColumnResized: (col: Int, widthPx: Int) -> Unit = { _, _ -> },
+  onRowResized: (row: Int, heightPx: Int) -> Unit = { _, _ -> },
+  onColumnAutoFit: (col: Int) -> Unit = {},
+  onAutoFilterClick: (col: Int) -> Unit = {},
+  onExpandRows: () -> Unit = {},
+  onExpandCols: () -> Unit = {},
   onScrollChanged: (x: Int, y: Int) -> Unit = { _, _ -> },
   onZoomChanged: (Float) -> Unit,
   onLoadMoreRows: () -> Unit,
@@ -165,6 +230,13 @@ fun XlsxPcWebViewStage(
   val latestCellSelected by rememberUpdatedState(onCellSelected)
   val latestRangeSelected by rememberUpdatedState(onRangeSelected)
   val latestCellEdited by rememberUpdatedState(onCellEdited)
+  val latestFormulaRefPicked by rememberUpdatedState(onFormulaRefPicked)
+  val latestColumnResized by rememberUpdatedState(onColumnResized)
+  val latestRowResized by rememberUpdatedState(onRowResized)
+  val latestColumnAutoFit by rememberUpdatedState(onColumnAutoFit)
+  val latestAutoFilterClick by rememberUpdatedState(onAutoFilterClick)
+  val latestExpandRows by rememberUpdatedState(onExpandRows)
+  val latestExpandCols by rememberUpdatedState(onExpandCols)
   val latestScrollChanged by rememberUpdatedState(onScrollChanged)
   val latestZoomChanged by rememberUpdatedState(onZoomChanged)
   val latestLoadMore by rememberUpdatedState(onLoadMoreRows)
@@ -172,6 +244,7 @@ fun XlsxPcWebViewStage(
   val latestSearchQuery by rememberUpdatedState(searchQuery)
   val latestIsEditMode by rememberUpdatedState(isEditMode)
   val latestRangeSelectMode by rememberUpdatedState(rangeSelectMode)
+  val latestFormulaPickMode by rememberUpdatedState(formulaPickMode)
 
   var useNativeFallback by remember(workbook.title) {
     mutableStateOf(WebViewSafety.shouldPreferNativeFallback())
@@ -190,6 +263,10 @@ fun XlsxPcWebViewStage(
       zoomCommandSignal = zoomCommandSignal,
       resetZoomSignal = resetZoomSignal,
       isEditMode = isEditMode,
+      showGridlines = showGridlines,
+      showHeadings = showHeadings,
+      showFormulas = showFormulas,
+      formulaPickMode = formulaPickMode,
       selectionRange = selectionRange,
       rangeSelectMode = rangeSelectMode,
       initialScrollX = initialScrollX,
@@ -198,6 +275,13 @@ fun XlsxPcWebViewStage(
       onCellSelected = latestCellSelected,
       onRangeSelected = latestRangeSelected,
       onCellEdited = latestCellEdited,
+      onFormulaRefPicked = latestFormulaRefPicked,
+      onColumnResized = latestColumnResized,
+      onRowResized = latestRowResized,
+      onColumnAutoFit = latestColumnAutoFit,
+      onAutoFilterClick = latestAutoFilterClick,
+      onExpandRows = latestExpandRows,
+      onExpandCols = latestExpandCols,
       onScrollChanged = latestScrollChanged,
       onZoomChanged = latestZoomChanged,
       onLoadMoreRows = latestLoadMore,
@@ -209,15 +293,17 @@ fun XlsxPcWebViewStage(
   val trackedScrollX = remember(sheet.sheetIndex) { AtomicInteger(initialScrollX) }
   val trackedScrollY = remember(sheet.sheetIndex) { AtomicInteger(initialScrollY) }
 
-  // NOTE: `isEditMode` and `selectionRange` are intentionally NOT keys here so toggling Edit Mode
-  // or tapping cells NEVER reloads the WebView or loses scroll position!
-  val htmlContent = remember(workbook, sheet, visibleRowLimit, isDarkTheme) {
+  val htmlContent = remember(workbook, sheet, visibleRowLimit, isDarkTheme, showGridlines, showHeadings, showFormulas) {
     XlsxPcHtmlRenderer.renderWorksheetHtml(
       workbook = workbook,
       sheet = sheet,
       visibleRowLimit = visibleRowLimit,
       isDarkTheme = isDarkTheme,
       isEditMode = latestIsEditMode,
+      showGridlines = showGridlines,
+      showHeadings = showHeadings,
+      showFormulas = showFormulas,
+      formulaPickMode = latestFormulaPickMode,
       initialRange = selectionRange,
       initialScrollX = trackedScrollX.get(),
       initialScrollY = trackedScrollY.get(),
@@ -246,6 +332,15 @@ fun XlsxPcWebViewStage(
     runCatching {
       webViewRef?.evaluateJavascript(
         "window.setRangeSelectMode && window.setRangeSelectMode(${if (rangeSelectMode) "true" else "false"});",
+        null,
+      )
+    }
+  }
+
+  LaunchedEffect(formulaPickMode) {
+    runCatching {
+      webViewRef?.evaluateJavascript(
+        "window.setFormulaPickMode && window.setFormulaPickMode(${if (formulaPickMode) "true" else "false"});",
         null,
       )
     }
@@ -333,6 +428,13 @@ fun XlsxPcWebViewStage(
               onCellSelectedCb = { addr, f, disp -> latestCellSelected(addr, f, disp) },
               onRangeSelectedCb = { rng -> latestRangeSelected(rng) },
               onCellEditedCb = { r, c, value -> latestCellEdited(r, c, value) },
+              onFormulaRefPickedCb = { ref -> latestFormulaRefPicked(ref) },
+              onColumnResizedCb = { col, w -> latestColumnResized(col, w) },
+              onRowResizedCb = { row, h -> latestRowResized(row, h) },
+              onColumnAutoFitCb = { col -> latestColumnAutoFit(col) },
+              onAutoFilterClickCb = { col -> latestAutoFilterClick(col) },
+              onExpandRowsCb = { latestExpandRows() },
+              onExpandColsCb = { latestExpandCols() },
               onScrollChangedCb = { x, y ->
                 trackedScrollX.set(x)
                 trackedScrollY.set(y)
@@ -370,7 +472,6 @@ fun XlsxPcWebViewStage(
               if (url.startsWith(XlsxPcHtmlRenderer.LOCAL_BASE_URL)) {
                 return WebResourceResponse("text/plain", "UTF-8", 204, "No Content", emptyMap(), ByteArrayInputStream(ByteArray(0)))
               }
-              // Strict 100% offline guard: block all external URLs/CDNs
               return WebResourceResponse("text/plain", "UTF-8", 403, "Offline Only", emptyMap(), ByteArrayInputStream(ByteArray(0)))
             }
 
@@ -379,6 +480,7 @@ fun XlsxPcWebViewStage(
                 view?.evaluateJavascript(
                   "window.setEditMode && window.setEditMode(${if (latestIsEditMode) "true" else "false"});" +
                     "window.setRangeSelectMode && window.setRangeSelectMode(${if (latestRangeSelectMode) "true" else "false"});" +
+                    "window.setFormulaPickMode && window.setFormulaPickMode(${if (latestFormulaPickMode) "true" else "false"});" +
                     "window.restoreScrollPos && window.restoreScrollPos(${trackedScrollX.get()}, ${trackedScrollY.get()});",
                   null,
                 )
@@ -438,14 +540,7 @@ private data class NativeMergeLookup(
 
 private fun cellKey(row: Int, col: Int): Long = (row.toLong() shl 32) or (col.toLong() and 0xFFFFFFFFL)
 
-/**
- * Full-featured pure-Compose PC-layout Excel grid with complete Read-Only & Edit Mode parity.
- * - Preserves exact original values, merged cells, strict original-only Freeze Panes (unless user sets),
- *   column widths, row heights, zoom scaling, colors, typography, and search navigation.
- * - In Edit Mode: single-tap selects cell (or extends range when rangeSelectMode is active),
- *   long-press extends selection range (B2:D6), double-tap opens inline BasicTextField editor.
- * - Smoothly switches Read-Only <-> Edit Mode without resetting scroll position.
- */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
 private fun XlsxNativeComposeFallbackGrid(
   workbook: XlsxWorkbookDocument,
@@ -459,6 +554,10 @@ private fun XlsxNativeComposeFallbackGrid(
   zoomCommandSignal: Int,
   resetZoomSignal: Int,
   isEditMode: Boolean,
+  showGridlines: Boolean,
+  showHeadings: Boolean,
+  showFormulas: Boolean,
+  formulaPickMode: Boolean,
   selectionRange: XlsxRange,
   rangeSelectMode: Boolean,
   initialScrollX: Int,
@@ -467,13 +566,20 @@ private fun XlsxNativeComposeFallbackGrid(
   onCellSelected: (address: String, formula: String, displayText: String) -> Unit,
   onRangeSelected: (XlsxRange) -> Unit,
   onCellEdited: (row: Int, col: Int, newValue: String) -> Unit,
+  onFormulaRefPicked: (ref: String) -> Unit,
+  onColumnResized: (col: Int, widthPx: Int) -> Unit,
+  onRowResized: (row: Int, heightPx: Int) -> Unit,
+  onColumnAutoFit: (col: Int) -> Unit,
+  onAutoFilterClick: (col: Int) -> Unit,
+  onExpandRows: () -> Unit,
+  onExpandCols: () -> Unit,
   onScrollChanged: (x: Int, y: Int) -> Unit,
   onZoomChanged: (Float) -> Unit,
   onLoadMoreRows: () -> Unit,
   onSearchStatus: (current: Int, total: Int) -> Unit,
 ) {
   val rowsToRender = visibleRowLimit.coerceIn(1, sheet.rowCount.coerceAtLeast(1))
-  val colsToRender = sheet.colCount.coerceIn(1, 128)
+  val colsToRender = sheet.colCount.coerceIn(1, 256)
 
   val visibleCols = remember(sheet, colsToRender) {
     (0 until colsToRender).filter { it !in sheet.hiddenCols }
@@ -518,24 +624,19 @@ private fun XlsxNativeComposeFallbackGrid(
   val listState = rememberLazyListState(initialFirstVisibleItemIndex = initialScrollY.coerceAtLeast(0))
   var zoomScale by remember(sheet.sheetIndex) { mutableFloatStateOf(targetZoomScale.coerceIn(0.5f, 2.5f)) }
   var activeHitIndex by remember(sheet.sheetIndex, searchQuery) { mutableIntStateOf(0) }
+  var formulaPickAnchor by remember(sheet.sheetIndex, formulaPickMode) { mutableStateOf<String?>(null) }
 
-  // Inline editor state for native Compose Edit Mode
   var inlineEditCoord by remember(sheet.sheetIndex) { mutableStateOf<Pair<Int, Int>?>(null) }
   var inlineEditDraft by remember(sheet.sheetIndex) { mutableStateOf("") }
 
   LaunchedEffect(isEditMode) {
-    if (!isEditMode) {
-      inlineEditCoord = null
-    }
+    if (!isEditMode) inlineEditCoord = null
   }
 
-  // Report scroll state back for session auto-save (without triggering reloads)
   LaunchedEffect(hScroll, listState) {
     snapshotFlow { hScroll.value to listState.firstVisibleItemIndex }
       .distinctUntilChanged()
-      .collect { (sx, sy) ->
-        onScrollChanged(sx, sy)
-      }
+      .collect { (sx, sy) -> onScrollChanged(sx, sy) }
   }
 
   LaunchedEffect(zoomCommandSignal) {
@@ -555,9 +656,7 @@ private fun XlsxNativeComposeFallbackGrid(
 
   val qLower = searchQuery.trim().lowercase(Locale.getDefault())
   val searchHits = remember(sheet, visibleRows, visibleCols, qLower) {
-    if (qLower.isEmpty()) {
-      emptyList()
-    } else {
+    if (qLower.isEmpty()) emptyList() else {
       val hits = mutableListOf<NativeExcelSearchHit>()
       for (r in visibleRows) {
         val rowMap = sheet.cellsByRow[r] ?: continue
@@ -581,11 +680,8 @@ private fun XlsxNativeComposeFallbackGrid(
     } else {
       activeHitIndex = 0
       onSearchStatus(1, searchHits.size)
-      val hit = searchHits[0]
-      val scrollIdx = scrollableRows.indexOf(hit.row)
-      if (scrollIdx >= 0) {
-        listState.animateScrollToItem(scrollIdx)
-      }
+      val scrollIdx = scrollableRows.indexOf(searchHits[0].row)
+      if (scrollIdx >= 0) listState.animateScrollToItem(scrollIdx)
     }
   }
 
@@ -593,11 +689,8 @@ private fun XlsxNativeComposeFallbackGrid(
     if (searchNextSignal > 0 && searchHits.isNotEmpty()) {
       activeHitIndex = (activeHitIndex + 1) % searchHits.size
       onSearchStatus(activeHitIndex + 1, searchHits.size)
-      val hit = searchHits[activeHitIndex]
-      val scrollIdx = scrollableRows.indexOf(hit.row)
-      if (scrollIdx >= 0) {
-        listState.animateScrollToItem(scrollIdx)
-      }
+      val scrollIdx = scrollableRows.indexOf(searchHits[activeHitIndex].row)
+      if (scrollIdx >= 0) listState.animateScrollToItem(scrollIdx)
     }
   }
 
@@ -605,11 +698,8 @@ private fun XlsxNativeComposeFallbackGrid(
     if (searchPrevSignal > 0 && searchHits.isNotEmpty()) {
       activeHitIndex = (activeHitIndex - 1 + searchHits.size) % searchHits.size
       onSearchStatus(activeHitIndex + 1, searchHits.size)
-      val hit = searchHits[activeHitIndex]
-      val scrollIdx = scrollableRows.indexOf(hit.row)
-      if (scrollIdx >= 0) {
-        listState.animateScrollToItem(scrollIdx)
-      }
+      val scrollIdx = scrollableRows.indexOf(searchHits[activeHitIndex].row)
+      if (scrollIdx >= 0) listState.animateScrollToItem(scrollIdx)
     }
   }
 
@@ -618,19 +708,21 @@ private fun XlsxNativeComposeFallbackGrid(
   val headerBg = if (isDarkTheme) Color(0xFF1E293B) else Color(0xFFF3F4F6)
   val activeHeaderBg = if (isDarkTheme) Color(0xFF14532D) else Color(0xFFD1FAE5)
   val activeHeaderText = if (isDarkTheme) Color(0xFFBBF7D0) else Color(0xFF065F46)
-  val gridBorder = if (isDarkTheme) Color(0xFF334155) else Color(0xFFD1D5DB)
+  val gridBorder = if (!showGridlines) Color.Transparent else if (isDarkTheme) Color(0xFF334155) else Color(0xFFD1D5DB)
+  val headerBorder = if (isDarkTheme) Color(0xFF475569) else Color(0xFFCBD5E1)
   val freezeDividerColor = if (isDarkTheme) Color(0xFF4ADE80) else Color(0xFF185C37)
   val headerTextColor = if (isDarkTheme) Color(0xFFCBD5E1) else Color(0xFF4B5563)
   val defaultTextColor = if (isDarkTheme) Color(0xFFF1F5F9) else Color(0xFF111827)
 
   val rowHeaderWidth = (44f * zoomScale).coerceIn(32f, 68f).dp
   val colHeaderHeight = (28f * zoomScale).coerceIn(22f, 44f).dp
+  val density = LocalDensity.current
 
   fun colWidthPx(c: Int): Float =
-    ((sheet.colWidthsPx[c] ?: sheet.defaultColWidthPx) * 0.95f * zoomScale).coerceIn(40f, 380f)
+    ((sheet.colWidthsPx[c] ?: sheet.defaultColWidthPx) * 0.95f * zoomScale).coerceIn(40f, 420f)
 
   fun rowHeightPx(r: Int): Float =
-    ((sheet.rowHeightsPx[r] ?: sheet.defaultRowHeightPx) * 1.1f * zoomScale).coerceIn(24f, 180f)
+    ((sheet.rowHeightsPx[r] ?: sheet.defaultRowHeightPx) * 1.1f * zoomScale).coerceIn(24f, 220f)
 
   fun commitInlineIfOpen() {
     val activeEdit = inlineEditCoord ?: return
@@ -642,6 +734,15 @@ private fun XlsxNativeComposeFallbackGrid(
     if (inlineEditCoord != null && inlineEditCoord != (r to c)) {
       commitInlineIfOpen()
     }
+    if (isEditMode && formulaPickMode) {
+      if (rangeSelectMode && formulaPickAnchor != null) {
+        onFormulaRefPicked("${formulaPickAnchor}:$addr")
+      } else {
+        formulaPickAnchor = addr
+        onFormulaRefPicked(addr)
+      }
+      return
+    }
     if (isEditMode && rangeSelectMode) {
       onRangeSelected(XlsxRange(selectionRange.startRow, selectionRange.startCol, r, c))
       return
@@ -651,6 +752,10 @@ private fun XlsxNativeComposeFallbackGrid(
   }
 
   fun handleCellDoubleTap(r: Int, c: Int, addr: String, formula: String, disp: String, rawForEdit: String) {
+    if (isEditMode && formulaPickMode) {
+      onFormulaRefPicked(addr)
+      return
+    }
     onCellSelected(addr, formula, disp)
     onRangeSelected(XlsxRange(r, c, r, c))
     if (isEditMode) {
@@ -660,7 +765,7 @@ private fun XlsxNativeComposeFallbackGrid(
   }
 
   fun handleCellLongPress(r: Int, c: Int) {
-    if (isEditMode) {
+    if (isEditMode && !formulaPickMode) {
       if (inlineEditCoord != null) commitInlineIfOpen()
       onRangeSelected(XlsxRange(selectionRange.startRow, selectionRange.startCol, r, c))
     }
@@ -671,73 +776,87 @@ private fun XlsxNativeComposeFallbackGrid(
       .fillMaxSize()
       .background(surfaceBg),
   ) {
-    // Excel column letter header bar (A, B, C...)
-    Row(
-      modifier = Modifier
-        .fillMaxWidth()
-        .background(headerBg),
-    ) {
-      Box(
-        modifier = Modifier
-          .width(rowHeaderWidth)
-          .height(colHeaderHeight)
-          .border(0.5.dp, gridBorder),
-      )
-      if (frozenCols.isNotEmpty()) {
-        for (c in frozenCols) {
-          val isColActive = c in selectionRange.minCol..selectionRange.maxCol
-          Box(
-            modifier = Modifier
-              .width(colWidthPx(c).dp)
-              .height(colHeaderHeight)
-              .background(if (isColActive) activeHeaderBg else headerBg)
-              .border(0.5.dp, gridBorder),
-            contentAlignment = Alignment.Center,
-          ) {
-            Text(
-              text = XlsxPcParser.colIndexToLetters(c),
-              fontSize = (11f * zoomScale).coerceIn(9f, 16f).sp,
-              fontWeight = FontWeight.SemiBold,
-              color = if (isColActive) activeHeaderText else headerTextColor,
-              maxLines = 1,
-            )
-          }
-        }
-        Box(
-          modifier = Modifier
-            .width(1.5.dp)
-            .height(colHeaderHeight)
-            .background(freezeDividerColor),
-        )
-      }
+    if (showHeadings) {
       Row(
         modifier = Modifier
-          .weight(1f)
-          .horizontalScroll(hScroll),
+          .fillMaxWidth()
+          .background(headerBg),
       ) {
-        for (c in scrollableCols) {
-          val isColActive = c in selectionRange.minCol..selectionRange.maxCol
+        Box(
+          modifier = Modifier
+            .width(rowHeaderWidth)
+            .height(colHeaderHeight)
+            .border(0.5.dp, headerBorder),
+        )
+        if (frozenCols.isNotEmpty()) {
+          for (c in frozenCols) {
+            NativeColHeaderCell(
+              colIndex = c,
+              widthDp = colWidthPx(c),
+              heightDp = colHeaderHeight.value,
+              zoomScale = zoomScale,
+              isActive = c in selectionRange.minCol..selectionRange.maxCol,
+              baseWidthPx = sheet.colWidthsPx[c] ?: sheet.defaultColWidthPx,
+              headerBg = headerBg,
+              activeHeaderBg = activeHeaderBg,
+              headerTextColor = headerTextColor,
+              activeHeaderText = activeHeaderText,
+              borderColor = headerBorder,
+              densityScale = density.density,
+              onResize = { newW -> onColumnResized(c, newW) },
+              onAutoFit = { onColumnAutoFit(c) },
+            )
+          }
           Box(
             modifier = Modifier
-              .width(colWidthPx(c).dp)
+              .width(1.5.dp)
               .height(colHeaderHeight)
-              .background(if (isColActive) activeHeaderBg else headerBg)
-              .border(0.5.dp, gridBorder),
+              .background(freezeDividerColor),
+          )
+        }
+        Row(
+          modifier = Modifier
+            .weight(1f)
+            .horizontalScroll(hScroll),
+        ) {
+          for (c in scrollableCols) {
+            NativeColHeaderCell(
+              colIndex = c,
+              widthDp = colWidthPx(c),
+              heightDp = colHeaderHeight.value,
+              zoomScale = zoomScale,
+              isActive = c in selectionRange.minCol..selectionRange.maxCol,
+              baseWidthPx = sheet.colWidthsPx[c] ?: sheet.defaultColWidthPx,
+              headerBg = headerBg,
+              activeHeaderBg = activeHeaderBg,
+              headerTextColor = headerTextColor,
+              activeHeaderText = activeHeaderText,
+              borderColor = headerBorder,
+              densityScale = density.density,
+              onResize = { newW -> onColumnResized(c, newW) },
+              onAutoFit = { onColumnAutoFit(c) },
+            )
+          }
+          Box(
+            modifier = Modifier
+              .width(72.dp)
+              .height(colHeaderHeight)
+              .background(Color(0xFFECFDF5))
+              .border(0.5.dp, headerBorder)
+              .clickable(onClick = onExpandCols),
             contentAlignment = Alignment.Center,
           ) {
             Text(
-              text = XlsxPcParser.colIndexToLetters(c),
-              fontSize = (11f * zoomScale).coerceIn(9f, 16f).sp,
-              fontWeight = FontWeight.SemiBold,
-              color = if (isColActive) activeHeaderText else headerTextColor,
-              maxLines = 1,
+              text = "+10 cột",
+              fontSize = 10.sp,
+              fontWeight = FontWeight.Bold,
+              color = Color(0xFF185C37),
             )
           }
         }
       }
     }
 
-    // Strict Frozen Rows (only rendered pinned if sheet.frozenRows > 0)
     if (frozenRows.isNotEmpty()) {
       for (r in frozenRows) {
         NativeExcelRowItem(
@@ -749,8 +868,12 @@ private fun XlsxNativeComposeFallbackGrid(
           mergeLookup = mergeLookup,
           hScroll = hScroll,
           zoomScale = zoomScale,
+          showHeadings = showHeadings,
+          showFormulas = showFormulas,
           rowHeaderWidthDp = rowHeaderWidth.value,
           rowHeightDp = rowHeightPx(r),
+          baseRowHeightPx = sheet.rowHeightsPx[r] ?: sheet.defaultRowHeightPx,
+          densityScale = density.density,
           colWidthPx = ::colWidthPx,
           selectionRange = selectionRange,
           isEditMode = isEditMode,
@@ -766,9 +889,12 @@ private fun XlsxNativeComposeFallbackGrid(
           activeHeaderBg = activeHeaderBg,
           activeHeaderText = activeHeaderText,
           gridBorder = gridBorder,
+          headerBorder = headerBorder,
           freezeDividerColor = freezeDividerColor,
           headerTextColor = headerTextColor,
           defaultTextColor = defaultTextColor,
+          onRowResize = { newH -> onRowResized(r, newH) },
+          onAutoFilterClick = onAutoFilterClick,
           onTap = ::handleCellTap,
           onDoubleTap = ::handleCellDoubleTap,
           onLongPress = ::handleCellLongPress,
@@ -777,7 +903,6 @@ private fun XlsxNativeComposeFallbackGrid(
       HorizontalDivider(thickness = 1.5.dp, color = freezeDividerColor)
     }
 
-    // Main scrollable rows
     LazyColumn(
       state = listState,
       modifier = Modifier
@@ -794,8 +919,12 @@ private fun XlsxNativeComposeFallbackGrid(
           mergeLookup = mergeLookup,
           hScroll = hScroll,
           zoomScale = zoomScale,
+          showHeadings = showHeadings,
+          showFormulas = showFormulas,
           rowHeaderWidthDp = rowHeaderWidth.value,
           rowHeightDp = rowHeightPx(r),
+          baseRowHeightPx = sheet.rowHeightsPx[r] ?: sheet.defaultRowHeightPx,
+          densityScale = density.density,
           colWidthPx = ::colWidthPx,
           selectionRange = selectionRange,
           isEditMode = isEditMode,
@@ -811,35 +940,111 @@ private fun XlsxNativeComposeFallbackGrid(
           activeHeaderBg = activeHeaderBg,
           activeHeaderText = activeHeaderText,
           gridBorder = gridBorder,
+          headerBorder = headerBorder,
           freezeDividerColor = freezeDividerColor,
           headerTextColor = headerTextColor,
           defaultTextColor = defaultTextColor,
+          onRowResize = { newH -> onRowResized(r, newH) },
+          onAutoFilterClick = onAutoFilterClick,
           onTap = ::handleCellTap,
           onDoubleTap = ::handleCellDoubleTap,
           onLongPress = ::handleCellLongPress,
         )
       }
 
-      if (rowsToRender < sheet.rowCount) {
-        item(key = "load_more_rows") {
-          Box(
-            modifier = Modifier
-              .fillMaxWidth()
-              .padding(12.dp),
-            contentAlignment = Alignment.Center,
-          ) {
+      item(key = "grid_edge_actions") {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .background(headerBg)
+            .padding(horizontal = 12.dp, vertical = 10.dp),
+          horizontalArrangement = Arrangement.spacedBy(10.dp, Alignment.CenterHorizontally),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          if (rowsToRender < sheet.rowCount) {
             Button(
               onClick = onLoadMoreRows,
               colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF185C37)),
             ) {
-              Text(
-                "Tải thêm ${minOf(XlsxPcHtmlRenderer.ROW_CHUNK_SIZE, sheet.rowCount - rowsToRender)} dòng ($rowsToRender / ${sheet.rowCount})",
-              )
+              Text("Tải thêm ${minOf(XlsxPcHtmlRenderer.ROW_CHUNK_SIZE, sheet.rowCount - rowsToRender)} dòng ($rowsToRender/${sheet.rowCount})")
+            }
+          } else {
+            Button(
+              onClick = onExpandRows,
+              colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF185C37)),
+            ) {
+              Text("+50 dòng")
+            }
+            OutlinedButton(onClick = onExpandCols) {
+              Text("+10 cột")
             }
           }
         }
       }
     }
+  }
+}
+
+@OptIn(ExperimentalFoundationApi::class)
+@Composable
+private fun NativeColHeaderCell(
+  colIndex: Int,
+  widthDp: Float,
+  heightDp: Float,
+  zoomScale: Float,
+  isActive: Boolean,
+  baseWidthPx: Int,
+  headerBg: Color,
+  activeHeaderBg: Color,
+  headerTextColor: Color,
+  activeHeaderText: Color,
+  borderColor: Color,
+  densityScale: Float,
+  onResize: (Int) -> Unit,
+  onAutoFit: () -> Unit,
+) {
+  var dragAccum by remember(colIndex, baseWidthPx) { mutableFloatStateOf(0f) }
+  Box(
+    modifier = Modifier
+      .width(widthDp.dp)
+      .height(heightDp.dp)
+      .background(if (isActive) activeHeaderBg else headerBg)
+      .border(0.5.dp, borderColor)
+      .combinedClickable(
+        onClick = {},
+        onDoubleClick = onAutoFit,
+      ),
+    contentAlignment = Alignment.Center,
+  ) {
+    Text(
+      text = XlsxPcParser.colIndexToLetters(colIndex),
+      fontSize = (11f * zoomScale).coerceIn(9f, 16f).sp,
+      fontWeight = FontWeight.SemiBold,
+      color = if (isActive) activeHeaderText else headerTextColor,
+      maxLines = 1,
+    )
+    // Right edge touch drag handle for column width resizing
+    Box(
+      modifier = Modifier
+        .align(Alignment.CenterEnd)
+        .width(10.dp)
+        .fillMaxHeight()
+        .pointerInput(colIndex, baseWidthPx, zoomScale) {
+          detectHorizontalDragGestures(
+            onDragStart = { dragAccum = 0f },
+            onDragEnd = {
+              val deltaPx = (dragAccum / (densityScale * zoomScale)).roundToInt()
+              if (kotlin.math.abs(deltaPx) >= 4) {
+                onResize((baseWidthPx + deltaPx).coerceIn(36, 520))
+              }
+              dragAccum = 0f
+            },
+            onHorizontalDrag = { _, dragAmount ->
+              dragAccum += dragAmount
+            },
+          )
+        },
+    )
   }
 }
 
@@ -853,8 +1058,12 @@ private fun NativeExcelRowItem(
   mergeLookup: NativeMergeLookup,
   hScroll: ScrollState,
   zoomScale: Float,
+  showHeadings: Boolean,
+  showFormulas: Boolean,
   rowHeaderWidthDp: Float,
   rowHeightDp: Float,
+  baseRowHeightPx: Int,
+  densityScale: Float,
   colWidthPx: (Int) -> Float,
   selectionRange: XlsxRange,
   isEditMode: Boolean,
@@ -870,34 +1079,60 @@ private fun NativeExcelRowItem(
   activeHeaderBg: Color,
   activeHeaderText: Color,
   gridBorder: Color,
+  headerBorder: Color,
   freezeDividerColor: Color,
   headerTextColor: Color,
   defaultTextColor: Color,
+  onRowResize: (Int) -> Unit,
+  onAutoFilterClick: (col: Int) -> Unit,
   onTap: (r: Int, c: Int, addr: String, formula: String, disp: String, rawForEdit: String) -> Unit,
   onDoubleTap: (r: Int, c: Int, addr: String, formula: String, disp: String, rawForEdit: String) -> Unit,
   onLongPress: (r: Int, c: Int) -> Unit,
 ) {
   val isRowActive = rowIndex in selectionRange.minRow..selectionRange.maxRow
+  var dragAccumY by remember(rowIndex, baseRowHeightPx) { mutableFloatStateOf(0f) }
+
   Row(modifier = Modifier.fillMaxWidth()) {
-    // Row number gutter
-    Box(
-      modifier = Modifier
-        .width(rowHeaderWidthDp.dp)
-        .height(rowHeightDp.dp)
-        .background(if (isRowActive) activeHeaderBg else headerBg)
-        .border(0.5.dp, gridBorder),
-      contentAlignment = Alignment.Center,
-    ) {
-      Text(
-        text = "${rowIndex + 1}",
-        fontSize = (11f * zoomScale).coerceIn(9f, 16f).sp,
-        fontWeight = if (isRowActive) FontWeight.Bold else FontWeight.Normal,
-        color = if (isRowActive) activeHeaderText else headerTextColor,
-        maxLines = 1,
-      )
+    if (showHeadings) {
+      Box(
+        modifier = Modifier
+          .width(rowHeaderWidthDp.dp)
+          .height(rowHeightDp.dp)
+          .background(if (isRowActive) activeHeaderBg else headerBg)
+          .border(0.5.dp, headerBorder),
+        contentAlignment = Alignment.Center,
+      ) {
+        Text(
+          text = "${rowIndex + 1}",
+          fontSize = (11f * zoomScale).coerceIn(9f, 16f).sp,
+          fontWeight = if (isRowActive) FontWeight.Bold else FontWeight.Normal,
+          color = if (isRowActive) activeHeaderText else headerTextColor,
+          maxLines = 1,
+        )
+        Box(
+          modifier = Modifier
+            .align(Alignment.BottomCenter)
+            .fillMaxWidth()
+            .height(8.dp)
+            .pointerInput(rowIndex, baseRowHeightPx, zoomScale) {
+              detectVerticalDragGestures(
+                onDragStart = { dragAccumY = 0f },
+                onDragEnd = {
+                  val deltaPx = (dragAccumY / (densityScale * zoomScale)).roundToInt()
+                  if (kotlin.math.abs(deltaPx) >= 3) {
+                    onRowResize((baseRowHeightPx + deltaPx).coerceIn(18, 320))
+                  }
+                  dragAccumY = 0f
+                },
+                onVerticalDrag = { _, dragAmount ->
+                  dragAccumY += dragAmount
+                },
+              )
+            },
+        )
+      }
     }
 
-    // Strict Frozen Columns (only if sheet.frozenCols > 0)
     if (frozenCols.isNotEmpty()) {
       NativeExcelCellStrip(
         workbook = workbook,
@@ -906,6 +1141,7 @@ private fun NativeExcelRowItem(
         cols = frozenCols,
         mergeLookup = mergeLookup,
         zoomScale = zoomScale,
+        showFormulas = showFormulas,
         rowHeightDp = rowHeightDp,
         colWidthPx = colWidthPx,
         selectionRange = selectionRange,
@@ -920,6 +1156,7 @@ private fun NativeExcelRowItem(
         surfaceBg = surfaceBg,
         gridBorder = gridBorder,
         defaultTextColor = defaultTextColor,
+        onAutoFilterClick = onAutoFilterClick,
         onTap = onTap,
         onDoubleTap = onDoubleTap,
         onLongPress = onLongPress,
@@ -932,7 +1169,6 @@ private fun NativeExcelRowItem(
       )
     }
 
-    // Horizontally scrollable cells
     Row(
       modifier = Modifier
         .weight(1f)
@@ -945,6 +1181,7 @@ private fun NativeExcelRowItem(
         cols = scrollableCols,
         mergeLookup = mergeLookup,
         zoomScale = zoomScale,
+        showFormulas = showFormulas,
         rowHeightDp = rowHeightDp,
         colWidthPx = colWidthPx,
         selectionRange = selectionRange,
@@ -959,6 +1196,7 @@ private fun NativeExcelRowItem(
         surfaceBg = surfaceBg,
         gridBorder = gridBorder,
         defaultTextColor = defaultTextColor,
+        onAutoFilterClick = onAutoFilterClick,
         onTap = onTap,
         onDoubleTap = onDoubleTap,
         onLongPress = onLongPress,
@@ -976,6 +1214,7 @@ private fun NativeExcelCellStrip(
   cols: List<Int>,
   mergeLookup: NativeMergeLookup,
   zoomScale: Float,
+  showFormulas: Boolean,
   rowHeightDp: Float,
   colWidthPx: (Int) -> Float,
   selectionRange: XlsxRange,
@@ -990,12 +1229,14 @@ private fun NativeExcelCellStrip(
   surfaceBg: Color,
   gridBorder: Color,
   defaultTextColor: Color,
+  onAutoFilterClick: (col: Int) -> Unit,
   onTap: (r: Int, c: Int, addr: String, formula: String, disp: String, rawForEdit: String) -> Unit,
   onDoubleTap: (r: Int, c: Int, addr: String, formula: String, disp: String, rawForEdit: String) -> Unit,
   onLongPress: (r: Int, c: Int) -> Unit,
 ) {
   val rowMap = sheet.cellsByRow[rowIndex]
   val colSet = remember(cols) { cols.toHashSet() }
+  val isFilterRow = sheet.autoFilterRow == rowIndex
 
   var i = 0
   while (i < cols.size) {
@@ -1003,7 +1244,6 @@ private fun NativeExcelCellStrip(
     val key = cellKey(rowIndex, c)
     val mergeRegion = mergeLookup.regionByCell[key]
 
-    // If covered horizontally by an earlier column in the same strip, skip (already spanned)
     if (mergeRegion != null && c > mergeRegion.startCol && mergeRegion.startCol in colSet) {
       i++
       continue
@@ -1032,7 +1272,11 @@ private fun NativeExcelCellStrip(
     val style = (cell ?: anchorCell)?.let { workbook.styles.getOrNull(it.styleIndex) }
 
     val addr = anchorCell?.address ?: "${XlsxPcParser.colIndexToLetters(anchorCol)}${anchorRow + 1}"
-    val disp = cell?.displayText.orEmpty()
+    val disp = if (showFormulas && !cell?.formula.isNullOrBlank()) {
+      cell?.formula.orEmpty()
+    } else {
+      cell?.displayText.orEmpty()
+    }
     val anchorDisp = anchorCell?.displayText.orEmpty()
     val rawForEdit = when {
       !anchorCell?.formula.isNullOrBlank() -> anchorCell?.formula.orEmpty()
@@ -1090,7 +1334,7 @@ private fun NativeExcelCellStrip(
     }
     val hAlign = when {
       style?.horizontalAlign == "center" -> Alignment.CenterHorizontally
-      style?.horizontalAlign == "right" || (style?.horizontalAlign == null && cell?.isNumeric == true) -> Alignment.End
+      style?.horizontalAlign == "right" || (!showFormulas && style?.horizontalAlign == null && cell?.isNumeric == true) -> Alignment.End
       else -> Alignment.Start
     }
     val boxAlignment = when {
@@ -1112,21 +1356,18 @@ private fun NativeExcelCellStrip(
       style?.isStrike == true -> TextDecoration.LineThrough
       else -> TextDecoration.None
     }
+    val indentStartDp = (5 + (style?.indentLevel ?: 0) * 8).dp
 
     Box(
       modifier = Modifier
         .width(spanWidth.dp)
         .height(rowHeightDp.dp)
         .background(baseBg)
-        .then(
-          if (isInMultiRange) {
-            Modifier.background(Color(0xFF185C37).copy(alpha = 0.14f))
-          } else Modifier,
-        )
+        .then(if (isInMultiRange) Modifier.background(Color(0xFF185C37).copy(alpha = 0.14f)) else Modifier)
         .then(
           if (isVerticalMergeContinue && !isSelPrimary) {
             Modifier.border(0.25.dp, baseBg)
-          } else {
+          } else if (isSelPrimary || hasExplicitBorder || gridBorder != Color.Transparent) {
             Modifier.border(
               width = when {
                 isSelPrimary -> 2.dp
@@ -1136,20 +1377,14 @@ private fun NativeExcelCellStrip(
               },
               color = cellBorderColor,
             )
-          },
+          } else Modifier,
         )
         .combinedClickable(
-          onClick = {
-            onTap(anchorRow, anchorCol, addr, anchorCell?.formula.orEmpty(), anchorDisp, rawForEdit)
-          },
-          onDoubleClick = {
-            onDoubleTap(anchorRow, anchorCol, addr, anchorCell?.formula.orEmpty(), anchorDisp, rawForEdit)
-          },
-          onLongClick = {
-            onLongPress(anchorRow, anchorCol)
-          },
+          onClick = { onTap(anchorRow, anchorCol, addr, anchorCell?.formula.orEmpty(), anchorDisp, rawForEdit) },
+          onDoubleClick = { onDoubleTap(anchorRow, anchorCol, addr, anchorCell?.formula.orEmpty(), anchorDisp, rawForEdit) },
+          onLongClick = { onLongPress(anchorRow, anchorCol) },
         )
-        .padding(horizontal = 5.dp, vertical = 2.dp),
+        .padding(start = indentStartDp, end = if (isFilterRow) 20.dp else 5.dp, top = 2.dp, bottom = 2.dp),
       contentAlignment = if (isInlineEditing) Alignment.CenterStart else boxAlignment,
     ) {
       if (isInlineEditing) {
@@ -1183,12 +1418,33 @@ private fun NativeExcelCellStrip(
           textDecoration = textDecor,
           textAlign = when {
             style?.horizontalAlign == "center" -> TextAlign.Center
-            style?.horizontalAlign == "right" || (style?.horizontalAlign == null && cell?.isNumeric == true) -> TextAlign.End
+            style?.horizontalAlign == "right" || (!showFormulas && style?.horizontalAlign == null && cell?.isNumeric == true) -> TextAlign.End
             else -> TextAlign.Start
           },
           maxLines = if (style?.wrapText == true || (mergeRegion != null && mergeRegion.rowSpan > 1)) 4 else 1,
           overflow = TextOverflow.Ellipsis,
         )
+      }
+
+      if (isFilterRow && !isInlineEditing) {
+        val filterActive = c in sheet.activeColumnFilters
+        Box(
+          modifier = Modifier
+            .align(Alignment.CenterEnd)
+            .size(16.dp)
+            .background(
+              if (filterActive) Color(0xFF185C37) else Color(0xFF94A3B8).copy(alpha = 0.25f),
+              RoundedCornerShape(3.dp),
+            )
+            .clickable { onAutoFilterClick(c) },
+          contentAlignment = Alignment.Center,
+        ) {
+          Text(
+            text = "▾",
+            fontSize = 10.sp,
+            color = if (filterActive) Color.White else Color(0xFF334155),
+          )
+        }
       }
     }
 

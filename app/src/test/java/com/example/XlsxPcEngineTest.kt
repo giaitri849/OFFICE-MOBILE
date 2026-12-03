@@ -4,7 +4,11 @@ import com.example.data.remote.DriveExcelDownloader
 import com.example.data.util.XlsxBorderPreset
 import com.example.data.util.XlsxCell
 import com.example.data.util.XlsxCellStyle
+import com.example.data.util.XlsxClearMode
+import com.example.data.util.XlsxDataOps
 import com.example.data.util.XlsxEditEngine
+import com.example.data.util.XlsxFileSaver
+import com.example.data.util.XlsxFilterCondition
 import com.example.data.util.XlsxNumberFormatter
 import com.example.data.util.XlsxParseResult
 import com.example.data.util.XlsxPcHtmlRenderer
@@ -697,6 +701,280 @@ class XlsxPcEngineTest {
     assertEquals("Sheet không sửa", rWb.sheets[1].cellsByRow[0]?.get(0)?.displayText)
     // Newly added Sheet 3 has its data!
     assertEquals("Dữ liệu mới", rWb.sheets[2].cellsByRow[0]?.get(0)?.displayText)
+  }
+
+  @Test
+  fun widePcGridInitializesAtLeast26ColsBy100RowsAndExpandsCleanly() {
+    val smallFile = tempFolder.newFile("small_2x2.xlsx")
+    smallFile.writeBytes(
+      buildZip(
+        mapOf(
+          "xl/workbook.xml" to """
+            <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                      xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <sheets><sheet name="Sheet1" sheetId="1" r:id="rId1"/></sheets>
+            </workbook>
+          """.trimIndent().toByteArray(Charsets.UTF_8),
+          "xl/_rels/workbook.xml.rels" to """
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Target="worksheets/sheet1.xml"/>
+            </Relationships>
+          """.trimIndent().toByteArray(Charsets.UTF_8),
+          "xl/worksheets/sheet1.xml" to """
+            <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <dimension ref="A1:B2"/>
+              <sheetData>
+                <row r="1"><c r="A1" t="inlineStr"><is><t>STT</t></is></c><c r="B1" t="inlineStr"><is><t>Tên</t></is></c></row>
+                <row r="2"><c r="A2"><v>1</v></c><c r="B2" t="inlineStr"><is><t>An</t></is></c></row>
+              </sheetData>
+            </worksheet>
+          """.trimIndent().toByteArray(Charsets.UTF_8),
+        )
+      )
+    )
+    val parsed = XlsxPcParser.parseXlsxFile(smallFile, "small_2x2.xlsx") as XlsxParseResult.Success
+    val s = parsed.workbook.sheets[0]
+    assertTrue("Sheet must have at least 26 columns (A..Z)", s.colCount >= 26)
+    assertTrue("Sheet must have at least 100 rows", s.rowCount >= 100)
+
+    var wb = parsed.workbook
+    wb = XlsxEditEngine.expandRows(wb, 0, 50)
+    wb = XlsxEditEngine.expandCols(wb, 0, 10)
+    assertEquals(s.rowCount + 50, wb.sheets[0].rowCount)
+    assertEquals(s.colCount + 10, wb.sheets[0].colCount)
+  }
+
+  @Test
+  fun formulaEngineEvaluates35PlusMathLogicLookupTextAndDateFunctions() {
+    var wb = XlsxWorkbookDocument(
+      title = "formulas.xlsx",
+      sheets = listOf(XlsxWorksheet(name = "Main", sheetIndex = 0, rowCount = 100, colCount = 26)),
+      styles = listOf(XlsxCellStyle()),
+    )
+    // Populate lookup & numeric table rows 1..5 (0-based 0..4)
+    val seed = listOf(
+      Triple(0, 0, "SP01"), Triple(0, 1, "Bút bi"), Triple(0, 2, "10"), Triple(0, 3, "5000"),
+      Triple(1, 0, "SP02"), Triple(1, 1, "Vở 200T"), Triple(1, 2, "20"), Triple(1, 3, "12000"),
+      Triple(2, 0, "SP03"), Triple(2, 1, "Thước"), Triple(2, 2, "30"), Triple(2, 3, "8000"),
+      Triple(3, 0, "SP01"), Triple(3, 1, "Bút chì"), Triple(3, 2, "40"), Triple(3, 3, "3000"),
+    )
+    for ((r, c, v) in seed) {
+      wb = XlsxEditEngine.editCell(wb, 0, r, c, v)
+    }
+
+    val checks = listOf(
+      "=SUM(C1:C4)" to "100",
+      "=AVERAGE(C1:C4)" to "25",
+      "=MIN(C1:C4)" to "10",
+      "=MAX(C1:C4)" to "40",
+      "=COUNT(C1:C4)" to "4",
+      "=COUNTA(A1:A5)" to "4",
+      "=COUNTBLANK(A1:A5)" to "1",
+      "=SUMIF(A1:A4,\"SP01\",C1:C4)" to "50",
+      "=SUMIFS(C1:C4,A1:A4,\"SP01\",D1:D4,\">=4000\")" to "10",
+      "=COUNTIF(A1:A4,\"SP01\")" to "2",
+      "=AVERAGEIF(A1:A4,\"SP01\",C1:C4)" to "25",
+      "=ROUND(3.14159, 2)" to "3.14",
+      "=ROUNDUP(3.12, 1)" to "3.2",
+      "=ROUNDDOWN(3.98, 1)" to "3.9",
+      "=INT(7.89)" to "7",
+      "=ABS(-42)" to "42",
+      "=MOD(17, 5)" to "2",
+      "=POWER(2, 5)" to "32",
+      "=SQRT(81)" to "9",
+      "=PRODUCT(C1:C2)" to "200",
+      "=RANK(30, C1:C4, 0)" to "2",
+      "=IF(AND(C1>=10, OR(D1=5000, D1=0)), IFERROR(10/2, 0), NOT(TRUE))" to "5",
+      "=VLOOKUP(\"SP02\", A1:D4, 2, FALSE)" to "Vở 200T",
+      "=INDEX(A1:D4, 3, 2)" to "Thước",
+      "=MATCH(\"SP03\", A1:A4, 0)" to "3",
+      "=CHOOSE(2, \"A\", \"B\", \"C\")" to "B",
+      "=CONCAT(LEFT(\"EduOffice\", 3), \"-\", UPPER(TRIM(\"  ok \")))" to "Edu-OK",
+      "=PROPER(\"nguyễn văn an\")" to "Nguyễn Văn An",
+      "=MID(\"XinChao\", 4, 4)" to "Chao",
+      "=RIGHT(\"ABC123\", 3)" to "123",
+      "=LEN(\"Hello\")" to "5",
+      "=LOWER(\"VN\")" to "vn",
+      "=TEXT(15000, \"#,##0\")" to "15,000",
+      "=VALUE(\"250\") + 50" to "300",
+      "=YEAR(DATE(2026, 9, 5))" to "2026",
+      "=MONTH(DATE(2026, 9, 5))" to "9",
+      "=DAY(DATE(2026, 9, 5))" to "5",
+    )
+
+    checks.forEachIndexed { idx, (formula, expected) ->
+      wb = XlsxEditEngine.editCell(wb, 0, idx, 5, formula)
+      val actual = wb.sheets[0].cellsByRow[idx]?.get(5)?.displayText
+      assertEquals("Formula failed at $formula", expected, actual)
+    }
+
+    // TODAY() & NOW() return formatted current date strings (non-empty, zero error)
+    wb = XlsxEditEngine.editCell(wb, 0, 40, 5, "=TODAY()")
+    assertFalse(wb.sheets[0].cellsByRow[40]?.get(5)?.displayText.orEmpty().startsWith("#"))
+    wb = XlsxEditEngine.editCell(wb, 0, 41, 5, "=NOW()")
+    assertFalse(wb.sheets[0].cellsByRow[41]?.get(5)?.displayText.orEmpty().startsWith("#"))
+  }
+
+  @Test
+  fun editEngineSupportsAutoSumFillClipboardFormatPainterSortFilterDedupFindReplaceAndExactFilename() {
+    var wb = XlsxWorkbookDocument(
+      title = "Bang_diem_Goc.xlsx",
+      sheets = listOf(XlsxWorksheet(name = "Diem", sheetIndex = 0, rowCount = 100, colCount = 26)),
+      styles = listOf(XlsxCellStyle()),
+    )
+    wb = XlsxEditEngine.editCell(wb, 0, 0, 0, "Tên")
+    wb = XlsxEditEngine.editCell(wb, 0, 0, 1, "Điểm")
+    wb = XlsxEditEngine.editCell(wb, 0, 1, 0, "Cường")
+    wb = XlsxEditEngine.editCell(wb, 0, 1, 1, "7")
+    wb = XlsxEditEngine.editCell(wb, 0, 2, 0, "An")
+    wb = XlsxEditEngine.editCell(wb, 0, 2, 1, "9")
+    wb = XlsxEditEngine.editCell(wb, 0, 3, 0, "An")
+    wb = XlsxEditEngine.editCell(wb, 0, 3, 1, "9")
+
+    // Remove Duplicates (header + 3 rows -> removes 1 duplicate An/9)
+    val (dedupWb, removed) = XlsxDataOps.removeDuplicates(wb, 0, XlsxRange(0, 0, 3, 1))
+    assertEquals(1, removed)
+    wb = dedupWb
+
+    // Sort Ascending by column B (7 before 9 -> Cường then An)
+    wb = XlsxDataOps.sortByColumn(wb, 0, sortCol = 1, ascending = true, hasHeaderRow = true)
+    assertEquals("Cường", wb.sheets[0].cellsByRow[1]?.get(0)?.displayText)
+    assertEquals("An", wb.sheets[0].cellsByRow[2]?.get(0)?.displayText)
+
+    // AutoSum below B2:B3 -> "=SUM(B2:B3)"
+    val autoSum = XlsxEditEngine.buildAutoSumFormula(wb.sheets[0], 3, 1, "SUM")
+    assertEquals("=SUM(B2:B3)", autoSum)
+    wb = XlsxEditEngine.editCell(wb, 0, 3, 1, autoSum)
+    assertEquals("16", wb.sheets[0].cellsByRow[3]?.get(1)?.displayText)
+
+    // AutoFilter hides rows not matching "An"
+    wb = XlsxDataOps.toggleAutoFilter(wb, 0, headerRow = 0)
+    wb = XlsxDataOps.applyColumnFilter(wb, 0, col = 0, allowedValues = setOf("An"))
+    assertTrue(1 in wb.sheets[0].hiddenRows)
+    assertFalse(2 in wb.sheets[0].hiddenRows)
+    wb = XlsxDataOps.clearAllFilters(wb, 0)
+    assertFalse(1 in wb.sheets[0].hiddenRows)
+
+    // Fill Down numeric series 1, 2 -> 3, 4
+    wb = XlsxEditEngine.editCell(wb, 0, 5, 0, "1")
+    wb = XlsxEditEngine.editCell(wb, 0, 6, 0, "2")
+    wb = XlsxEditEngine.fillDown(wb, 0, XlsxRange(5, 0, 8, 0))
+    assertEquals("3", wb.sheets[0].cellsByRow[7]?.get(0)?.displayText)
+    assertEquals("4", wb.sheets[0].cellsByRow[8]?.get(0)?.displayText)
+
+    // Style + Indent + Strikethrough + Format Painter + Paste Values + Find & Replace
+    wb = XlsxEditEngine.applyStyleToRange(wb, 0, XlsxRange(0, 0, 0, 0)) {
+      it.copy(isBold = true, isStrike = true, fillColorHex = "#DCFCE7")
+    }
+    wb = XlsxEditEngine.adjustIndent(wb, 0, XlsxRange(0, 0, 0, 0), +1)
+    val a1Style = wb.styles[wb.sheets[0].cellsByRow[0]?.get(0)?.styleIndex ?: 0]
+    assertTrue(a1Style.isStrike)
+    assertEquals(1, a1Style.indentLevel)
+
+    wb = XlsxEditEngine.applyFormatPainter(wb, 0, XlsxRange(0, 1, 0, 1), a1Style)
+    val b1Style = wb.styles[wb.sheets[0].cellsByRow[0]?.get(1)?.styleIndex ?: 0]
+    assertTrue(b1Style.isBold && b1Style.isStrike)
+
+    val clip = XlsxEditEngine.copyRange(wb, 0, XlsxRange(3, 1, 3, 1), isCut = false)!!
+    wb = XlsxEditEngine.pasteRange(wb, 0, targetRow = 3, targetCol = 2, clipboard = clip, valuesOnly = true)
+    assertEquals("16", wb.sheets[0].cellsByRow[3]?.get(2)?.displayText)
+    assertEquals(null, wb.sheets[0].cellsByRow[3]?.get(2)?.formula)
+
+    val (replacedWb, replCount) = XlsxDataOps.replaceAll(wb, 0, "Cường", "Bình", matchCase = false)
+    assertEquals(1, replCount)
+    assertEquals("Bình", replacedWb.sheets[0].cellsByRow[1]?.get(0)?.displayText)
+
+    // Exact filename preservation checks (never adds _edited, _copy, or (1))
+    assertEquals("BaoCao_Thang12.xlsx", XlsxFileSaver.normalizeExactXlsxFileName("BaoCao_Thang12.xlsx"))
+    assertEquals("BaoCao_Thang12.xlsx", XlsxFileSaver.normalizeExactXlsxFileName("BaoCao_Thang12.xls"))
+    assertEquals("BaoCao_Thang12.xlsx", XlsxFileSaver.normalizeExactXlsxFileName("BaoCao_Thang12"))
+  }
+
+  @Test
+  fun surgicalWriterHandlesDeletedSheetDuplicatedSheetTabColorIndentAndAutoFilterRoundTrip() {
+    val origFile = tempFolder.newFile("multi_sheet_ops.xlsx")
+    origFile.writeBytes(
+      buildZip(
+        mapOf(
+          "[Content_Types].xml" to """
+            <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
+              <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
+              <Default Extension="xml" ContentType="application/xml"/>
+              <Override PartName="/xl/workbook.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"/>
+              <Override PartName="/xl/worksheets/sheet1.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+              <Override PartName="/xl/worksheets/sheet2.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"/>
+              <Override PartName="/xl/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml"/>
+            </Types>
+          """.trimIndent().toByteArray(Charsets.UTF_8),
+          "_rels/.rels" to """
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="xl/workbook.xml"/>
+            </Relationships>
+          """.trimIndent().toByteArray(Charsets.UTF_8),
+          "xl/workbook.xml" to """
+            <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+                      xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
+              <sheets>
+                <sheet name="XoaSheetNay" sheetId="1" r:id="rId1"/>
+                <sheet name="ChinhThuc" sheetId="2" r:id="rId2"/>
+              </sheets>
+            </workbook>
+          """.trimIndent().toByteArray(Charsets.UTF_8),
+          "xl/_rels/workbook.xml.rels" to """
+            <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+              <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet1.xml"/>
+              <Relationship Id="rId2" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet" Target="worksheets/sheet2.xml"/>
+              <Relationship Id="rId3" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+            </Relationships>
+          """.trimIndent().toByteArray(Charsets.UTF_8),
+          "xl/styles.xml" to """
+            <styleSheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <fonts count="1"><font><sz val="11"/><name val="Calibri"/></font></fonts>
+              <fills count="2"><fill><patternFill patternType="none"/></fill><fill><patternFill patternType="gray125"/></fill></fills>
+              <borders count="1"><border><left/><right/><top/><bottom/><diagonal/></border></borders>
+              <cellXfs count="1"><xf numFmtId="0" fontId="0" fillId="0" borderId="0"/></cellXfs>
+            </styleSheet>
+          """.trimIndent().toByteArray(Charsets.UTF_8),
+          "xl/worksheets/sheet1.xml" to """
+            <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <sheetData><row r="1"><c r="A1" t="inlineStr"><is><t>Tạm</t></is></c></row></sheetData>
+            </worksheet>
+          """.trimIndent().toByteArray(Charsets.UTF_8),
+          "xl/worksheets/sheet2.xml" to """
+            <worksheet xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main">
+              <dimension ref="A1:A2"/>
+              <sheetViews><sheetView workbookViewId="0"/></sheetViews>
+              <sheetData>
+                <row r="1"><c r="A1" t="inlineStr"><is><t>Hạng mục</t></is></c></row>
+                <row r="2"><c r="A2" t="inlineStr"><is><t>Toán</t></is></c></row>
+              </sheetData>
+            </worksheet>
+          """.trimIndent().toByteArray(Charsets.UTF_8),
+        )
+      )
+    )
+
+    var wb = (XlsxPcParser.parseXlsxFile(origFile, "multi_sheet_ops.xlsx") as XlsxParseResult.Success).workbook
+    // Delete sheet 0 ("XoaSheetNay"), customize sheet 0 ("ChinhThuc"), duplicate it
+    wb = XlsxEditEngine.deleteSheet(wb, 0).first
+    wb = XlsxEditEngine.setSheetTabColor(wb, 0, "#DC2626")
+    wb = XlsxEditEngine.adjustIndent(wb, 0, XlsxRange(1, 0, 1, 0), +2)
+    wb = XlsxDataOps.toggleAutoFilter(wb, 0, headerRow = 0)
+    val (wbWithDup, dupIdx) = XlsxEditEngine.duplicateSheet(wb, 0)
+    wb = wbWithDup
+
+    val outFile = tempFolder.newFile("multi_sheet_saved.xlsx")
+    val res = XlsxSurgicalWriter.writeRoundTripToFile(origFile, wb, setOf(0, dupIdx), outFile)
+    assertTrue("Round-trip failed: ${res.exceptionOrNull()}", res.isSuccess)
+
+    val reparsed = XlsxPcParser.parseXlsxFile(outFile, "multi_sheet_saved.xlsx") as XlsxParseResult.Success
+    assertEquals(listOf("ChinhThuc", "ChinhThuc (2)"), reparsed.workbook.sheets.map { it.name })
+    val sheet0 = reparsed.workbook.sheets[0]
+    assertEquals(0, sheet0.autoFilterRow)
+    assertEquals("#DC2626", sheet0.tabColorHex)
+    val a2Style = reparsed.workbook.styles[sheet0.cellsByRow[1]?.get(0)?.styleIndex ?: 0]
+    assertEquals(2, a2Style.indentLevel)
+    assertEquals("Toán", reparsed.workbook.sheets[1].cellsByRow[1]?.get(0)?.displayText)
   }
 
   private fun buildZip(entries: Map<String, ByteArray>): ByteArray {
