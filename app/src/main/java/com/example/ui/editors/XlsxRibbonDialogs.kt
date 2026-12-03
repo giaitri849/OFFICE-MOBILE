@@ -47,6 +47,7 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import com.example.data.util.XlsxConditionalOperator
 import com.example.data.util.XlsxFilterCondition
 import com.example.data.util.XlsxFindMatch
 import com.example.data.util.XlsxRange
@@ -65,7 +66,7 @@ private data class FormulaCategoryGroup(
 )
 
 /**
- * Categorized 35+ Offline Excel Formula Picker Dialog (Toán & Thống kê, Logic & Tra cứu, Văn bản, Ngày giờ).
+ * Categorized 47+ Offline Excel Formula Picker Dialog (Toán & Thống kê, Logic & Tra cứu, Văn bản, Ngày giờ).
  */
 @Composable
 fun XlsxCategorizedFormulaDialog(
@@ -87,10 +88,15 @@ fun XlsxCategorizedFormulaDialog(
           FormulaCatalogItem("MIN", "=MIN($ref)", "Giá trị nhỏ nhất"),
           FormulaCatalogItem("MAX", "=MAX($ref)", "Giá trị lớn nhất"),
           FormulaCatalogItem("PRODUCT", "=PRODUCT($ref)", "Nhân các giá trị số"),
+          FormulaCatalogItem("SUMPRODUCT", "=SUMPRODUCT(A2:A10, B2:B10)", "Tổng tích tương ứng giữa các mảng/cột"),
           FormulaCatalogItem("SUMIF", "=SUMIF(A2:A10, \">0\", B2:B10)", "Tính tổng theo 1 điều kiện"),
           FormulaCatalogItem("SUMIFS", "=SUMIFS(C2:C10, A2:A10, \"Toán\", B2:B10, \">=8\")", "Tính tổng nhiều điều kiện"),
-          FormulaCatalogItem("AVERAGEIF", "=AVERAGEIF(A2:A10, \">=5\")", "Trung bình theo điều kiện"),
-          FormulaCatalogItem("COUNTIF", "=COUNTIF($ref, \">=5\")", "Đếm theo điều kiện"),
+          FormulaCatalogItem("COUNTIF", "=COUNTIF($ref, \">=5\")", "Đếm theo 1 điều kiện"),
+          FormulaCatalogItem("COUNTIFS", "=COUNTIFS(A2:A10, \"Toán\", B2:B10, \">=8\")", "Đếm theo nhiều điều kiện"),
+          FormulaCatalogItem("AVERAGEIF", "=AVERAGEIF(A2:A10, \">=5\")", "Trung bình theo 1 điều kiện"),
+          FormulaCatalogItem("AVERAGEIFS", "=AVERAGEIFS(C2:C10, A2:A10, \"Toán\", B2:B10, \">=5\")", "Trung bình theo nhiều điều kiện"),
+          FormulaCatalogItem("MAXIFS", "=MAXIFS(C2:C10, A2:A10, \"Toán\")", "Giá trị lớn nhất theo nhiều điều kiện"),
+          FormulaCatalogItem("MINIFS", "=MINIFS(C2:C10, A2:A10, \"Toán\")", "Giá trị nhỏ nhất theo nhiều điều kiện"),
           FormulaCatalogItem("ROUND", "=ROUND(A1, 2)", "Làm tròn số đến n chữ số thập phân"),
           FormulaCatalogItem("ROUNDUP", "=ROUNDUP(A1, 0)", "Làm tròn lên"),
           FormulaCatalogItem("ROUNDDOWN", "=ROUNDDOWN(A1, 0)", "Làm tròn xuống"),
@@ -110,6 +116,7 @@ fun XlsxCategorizedFormulaDialog(
           FormulaCatalogItem("AND", "=AND(A1>=5, B1>=5)", "Đúng khi tất cả điều kiện đúng"),
           FormulaCatalogItem("OR", "=OR(A1>=8, B1>=8)", "Đúng khi ít nhất 1 điều kiện đúng"),
           FormulaCatalogItem("NOT", "=NOT(A1=0)", "Đảo ngược logic Đúng/Sai"),
+          FormulaCatalogItem("XLOOKUP", "=XLOOKUP(A2, D2:D10, E2:E10, \"Không thấy\")", "Tra cứu linh hoạt hai chiều XLOOKUP"),
           FormulaCatalogItem("VLOOKUP", "=VLOOKUP(A2, D2:F10, 2, FALSE)", "Tra cứu theo cột dọc"),
           FormulaCatalogItem("HLOOKUP", "=HLOOKUP(A2, D1:H4, 2, FALSE)", "Tra cứu theo hàng ngang"),
           FormulaCatalogItem("INDEX", "=INDEX(A1:C10, 2, 3)", "Lấy giá trị theo vị trí dòng/cột"),
@@ -121,6 +128,9 @@ fun XlsxCategorizedFormulaDialog(
         labelVi = "Văn bản",
         items = listOf(
           FormulaCatalogItem("CONCAT", "=CONCAT(A1, \" \", B1)", "Nối nhiều chuỗi văn bản"),
+          FormulaCatalogItem("SUBSTITUTE", "=SUBSTITUTE(A1, \"cũ\", \"mới\")", "Thay thế chuỗi văn bản con"),
+          FormulaCatalogItem("FIND", "=FIND(\"A\", A1, 1)", "Tìm vị trí chuỗi (phân biệt HOA/thường)"),
+          FormulaCatalogItem("SEARCH", "=SEARCH(\"a\", A1, 1)", "Tìm vị trí chuỗi (không phân biệt HOA/thường)"),
           FormulaCatalogItem("LEFT", "=LEFT(A1, 3)", "Lấy n ký tự bên trái"),
           FormulaCatalogItem("RIGHT", "=RIGHT(A1, 3)", "Lấy n ký tự bên phải"),
           FormulaCatalogItem("MID", "=MID(A1, 2, 4)", "Cắt chuỗi ở vị trí giữa"),
@@ -139,6 +149,9 @@ fun XlsxCategorizedFormulaDialog(
           FormulaCatalogItem("TODAY", "=TODAY()", "Ngày hiện tại"),
           FormulaCatalogItem("NOW", "=NOW()", "Ngày và giờ hiện tại"),
           FormulaCatalogItem("DATE", "=DATE(2026, 9, 5)", "Tạo ngày từ Năm, Tháng, Ngày"),
+          FormulaCatalogItem("DATEDIF", "=DATEDIF(A1, B1, \"D\")", "Khoảng cách giữa 2 ngày (Y, M, D)"),
+          FormulaCatalogItem("WEEKDAY", "=WEEKDAY(A1, 2)", "Thứ trong tuần của một ngày"),
+          FormulaCatalogItem("EOMONTH", "=EOMONTH(A1, 0)", "Ngày cuối cùng của tháng"),
           FormulaCatalogItem("DAY", "=DAY(A1)", "Lấy số ngày trong tháng"),
           FormulaCatalogItem("MONTH", "=MONTH(A1)", "Lấy số tháng trong năm"),
           FormulaCatalogItem("YEAR", "=YEAR(A1)", "Lấy số năm"),
@@ -546,7 +559,7 @@ fun XlsxSheetTabMenuDialog(
 }
 
 /**
- * Export / Print PDF Dialog (A4 Portrait or A4 Landscape).
+ * Export / Print PDF Dialog (A4 Portrait or A4 Landscape + Fit All Columns on One Page).
  */
 @Composable
 fun XlsxExportPdfDialog(
@@ -556,6 +569,7 @@ fun XlsxExportPdfDialog(
   onDismiss: () -> Unit,
 ) {
   var isLandscape by remember { mutableStateOf(true) }
+  var fitAllColsOnePage by remember { mutableStateOf(true) }
 
   AlertDialog(
     onDismissRequest = onDismiss,
@@ -563,7 +577,7 @@ fun XlsxExportPdfDialog(
     text = {
       Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
         Text(
-          "Chọn hướng giấy A4 (bảng tính tự động co gọn khớp chiều ngang trang giấy):",
+          "Thiết lập trang in A4 chuẩn máy tính:",
           style = MaterialTheme.typography.bodySmall,
           color = MaterialTheme.colorScheme.onSurfaceVariant,
         )
@@ -580,6 +594,22 @@ fun XlsxExportPdfDialog(
         ) {
           RadioButton(selected = !isLandscape, onClick = { isLandscape = false })
           Text("Khổ dọc A4 (Portrait)", style = MaterialTheme.typography.bodyMedium)
+        }
+        Row(
+          verticalAlignment = Alignment.CenterVertically,
+          modifier = Modifier
+            .fillMaxWidth()
+            .clickable { fitAllColsOnePage = !fitAllColsOnePage },
+        ) {
+          Checkbox(
+            checked = fitAllColsOnePage,
+            onCheckedChange = { fitAllColsOnePage = it },
+          )
+          Text(
+            "Co vừa tất cả cột vào 1 trang ngang (Fit All Columns on One Page)",
+            style = MaterialTheme.typography.bodySmall,
+            fontWeight = FontWeight.SemiBold,
+          )
         }
         Spacer(modifier = Modifier.height(4.dp))
         Button(
@@ -602,3 +632,196 @@ fun XlsxExportPdfDialog(
     },
   )
 }
+
+/**
+ * Conditional Formatting Dialog (Định dạng có điều kiện):
+ * Highlights cells in [selectionRange] by rule (Lớn hơn, Nhỏ hơn, Bằng, Chứa chữ, Tô màu giá trị trùng lặp).
+ */
+@Composable
+fun XlsxConditionalFormattingDialog(
+  selectionRange: XlsxRange,
+  onDismiss: () -> Unit,
+  onApplyRule: (
+    operator: XlsxConditionalOperator,
+    thresholdText: String,
+    fillColorHex: String,
+    textColorHex: String,
+  ) -> Unit,
+) {
+  var operator by remember { mutableStateOf(XlsxConditionalOperator.GREATER_THAN) }
+  var thresholdText by remember { mutableStateOf("") }
+
+  val colorPresets = remember {
+    listOf(
+      Triple("#FEE2E2", "#991B1B", "Đỏ nhạt — Chữ đỏ đậm"),
+      Triple("#FEF9C3", "#854D0E", "Vàng nhạt — Chữ nâu vàng"),
+      Triple("#DCFCE7", "#166534", "Xanh lá nhạt — Chữ xanh đậm"),
+      Triple("#DBEAFE", "#1E40AF", "Xanh dương nhạt — Chữ xanh"),
+    )
+  }
+  var selectedPresetIdx by remember { mutableIntStateOf(0) }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = {
+      Text(
+        "Định dạng có điều kiện (${selectionRange.toRefLabel()})",
+        fontWeight = FontWeight.Bold,
+      )
+    },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text(
+          "Chọn quy tắc tô màu nổi bật các ô thỏa mãn điều kiện:",
+          style = MaterialTheme.typography.labelMedium,
+        )
+        XlsxConditionalOperator.entries.forEach { op ->
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable { operator = op }
+              .padding(vertical = 2.dp),
+          ) {
+            RadioButton(selected = operator == op, onClick = { operator = op })
+            Text(text = op.labelVi, style = MaterialTheme.typography.bodyMedium)
+          }
+        }
+        if (operator != XlsxConditionalOperator.DUPLICATE_VALUES) {
+          OutlinedTextField(
+            value = thresholdText,
+            onValueChange = { thresholdText = it },
+            label = { Text("Giá trị so sánh (ví dụ: 5, 100, Đạt...)") },
+            singleLine = true,
+            modifier = Modifier.fillMaxWidth().testTag("xlsx_cond_fmt_value_input"),
+          )
+        }
+        Text(
+          "Kiểu tô màu:",
+          style = MaterialTheme.typography.labelMedium,
+          fontWeight = FontWeight.SemiBold,
+        )
+        colorPresets.forEachIndexed { idx, (fillHex, textHex, label) ->
+          val sel = idx == selectedPresetIdx
+          Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = parseRibbonColorSafe(fillHex),
+            border = BorderStroke(
+              width = if (sel) 2.dp else 1.dp,
+              color = if (sel) DialogExcelGreen else Color.Gray.copy(alpha = 0.4f),
+            ),
+            modifier = Modifier
+              .fillMaxWidth()
+              .clickable { selectedPresetIdx = idx },
+          ) {
+            Text(
+              text = label,
+              color = parseRibbonColorSafe(textHex),
+              fontWeight = if (sel) FontWeight.Bold else FontWeight.Medium,
+              fontSize = 12.5.sp,
+              modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
+            )
+          }
+        }
+      }
+    },
+    confirmButton = {
+      Button(
+        onClick = {
+          val (fillHex, textHex, _) = colorPresets[selectedPresetIdx]
+          onApplyRule(operator, thresholdText, fillHex, textHex)
+        },
+        enabled = operator == XlsxConditionalOperator.DUPLICATE_VALUES || thresholdText.isNotBlank(),
+        colors = ButtonDefaults.buttonColors(containerColor = DialogExcelGreen),
+        modifier = Modifier.testTag("xlsx_cond_fmt_apply_btn"),
+      ) {
+        Text("Áp dụng")
+      }
+    },
+    dismissButton = {
+      TextButton(onClick = onDismiss) { Text("Hủy") }
+    },
+  )
+}
+
+/**
+ * Cell Note / Comment Dialog (Ghi chú ô):
+ * Allows viewing, adding, editing, or deleting a note on a cell (displays a red top-right triangle on the cell).
+ */
+@Composable
+fun XlsxCellNoteDialog(
+  cellAddress: String,
+  initialNote: String,
+  isEditMode: Boolean,
+  onDismiss: () -> Unit,
+  onSaveNote: (String?) -> Unit,
+) {
+  var noteText by remember(cellAddress, initialNote) { mutableStateOf(initialNote) }
+
+  AlertDialog(
+    onDismissRequest = onDismiss,
+    title = { Text("Ghi chú ô $cellAddress", fontWeight = FontWeight.Bold) },
+    text = {
+      Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        if (isEditMode) {
+          OutlinedTextField(
+            value = noteText,
+            onValueChange = { noteText = it },
+            label = { Text("Nội dung ghi chú cho ô $cellAddress") },
+            minLines = 3,
+            maxLines = 6,
+            modifier = Modifier.fillMaxWidth().testTag("xlsx_cell_note_input"),
+          )
+          Text(
+            "Ô có ghi chú sẽ hiển thị dấu tam giác đỏ ở góc phải trên giống Excel PC.",
+            style = MaterialTheme.typography.bodySmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+          )
+        } else {
+          Surface(
+            shape = RoundedCornerShape(8.dp),
+            color = Color(0xFFFEF9C3),
+            border = BorderStroke(1.dp, Color(0xFFF59E0B)),
+            modifier = Modifier.fillMaxWidth(),
+          ) {
+            Text(
+              text = noteText.ifBlank { "(Không có ghi chú)" },
+              color = Color(0xFF1E293B),
+              style = MaterialTheme.typography.bodyMedium,
+              modifier = Modifier.padding(12.dp),
+            )
+          }
+        }
+      }
+    },
+    confirmButton = {
+      if (isEditMode) {
+        Button(
+          onClick = { onSaveNote(noteText) },
+          colors = ButtonDefaults.buttonColors(containerColor = DialogExcelGreen),
+          modifier = Modifier.testTag("xlsx_cell_note_save_btn"),
+        ) {
+          Text("Lưu ghi chú")
+        }
+      } else {
+        TextButton(onClick = onDismiss) { Text("Đóng") }
+      }
+    },
+    dismissButton = {
+      if (isEditMode) {
+        Row {
+          if (initialNote.isNotBlank()) {
+            TextButton(
+              onClick = { onSaveNote(null) },
+              modifier = Modifier.testTag("xlsx_cell_note_delete_btn"),
+            ) {
+              Text("Xóa ghi chú", color = MaterialTheme.colorScheme.error)
+            }
+          }
+          TextButton(onClick = onDismiss) { Text("Hủy") }
+        }
+      }
+    },
+  )
+}
+

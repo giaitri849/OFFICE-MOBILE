@@ -13,6 +13,10 @@ import android.webkit.WebView
 import android.webkit.WebViewClient
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroidSize
+import androidx.compose.foundation.gestures.calculateZoom
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -49,6 +53,8 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.input.pointer.positionChanged
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.SpanStyle
@@ -64,10 +70,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
 import coil.compose.AsyncImage
+import android.content.Context
+import android.print.PrintAttributes
+import android.print.PrintManager
+import androidx.annotation.Keep
 import com.example.data.util.DocxBlock
 import com.example.data.util.DocxParagraphBlock
 import com.example.data.util.DocxPcDocument
 import com.example.data.util.DocxPcHtmlRenderer
+import com.example.data.util.DocxReadingTheme
 import com.example.data.util.DocxTableBlock
 import com.example.ui.components.WebViewSafety
 import org.json.JSONObject
@@ -77,9 +88,12 @@ import java.io.FileInputStream
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 
+@Keep
 private class DocxJsBridge(
   private val onZoomChangedCb: (percent: Int) -> Unit,
+  private val onZoomGestureActiveCb: (active: Boolean) -> Unit = {},
   private val onSearchStatusCb: (current: Int, total: Int) -> Unit,
+  private val onScrollYChangedCb: (scrollY: Int) -> Unit = {},
 ) {
   private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -89,8 +103,18 @@ private class DocxJsBridge(
   }
 
   @JavascriptInterface
+  fun onZoomGestureState(active: Boolean) {
+    mainHandler.post { onZoomGestureActiveCb(active) }
+  }
+
+  @JavascriptInterface
   fun onSearchStatus(current: Int, total: Int) {
     mainHandler.post { onSearchStatusCb(current, total) }
+  }
+
+  @JavascriptInterface
+  fun onScrollYChanged(scrollY: Int) {
+    mainHandler.post { onScrollYChangedCb(scrollY) }
   }
 }
 
@@ -107,6 +131,11 @@ private class DocxJsBridge(
 fun DocxPcWebViewStage(
   doc: DocxPcDocument,
   isDarkTheme: Boolean,
+  readingTheme: DocxReadingTheme = if (isDarkTheme) DocxReadingTheme.DARK else DocxReadingTheme.LIGHT,
+  lineSpacingScale: Float = 1.0f,
+  initialScrollY: Int = 0,
+  jumpScrollYSignal: Pair<Int, Int> = 0 to 0,
+  printDocumentSignal: Int = 0,
   zoomInSignal: Int,
   zoomOutSignal: Int,
   resetZoomSignal: Int,
@@ -116,12 +145,17 @@ fun DocxPcWebViewStage(
   jumpHeadingSignal: Pair<Int, String>,
   modifier: Modifier = Modifier,
   onZoomChanged: (percent: Int) -> Unit,
+  onZoomGestureActive: (active: Boolean) -> Unit = {},
   onSearchStatus: (current: Int, total: Int) -> Unit,
+  onScrollYChanged: (scrollY: Int) -> Unit = {},
 ) {
   val context = LocalContext.current
   val latestZoomChanged by rememberUpdatedState(onZoomChanged)
+  val latestZoomGestureActive by rememberUpdatedState(onZoomGestureActive)
   val latestSearchStatus by rememberUpdatedState(onSearchStatus)
+  val latestScrollYChanged by rememberUpdatedState(onScrollYChanged)
   val latestSearchQuery by rememberUpdatedState(searchQuery)
+  val latestInitialScrollY by rememberUpdatedState(initialScrollY)
 
   var useNativeFallback by remember(doc.title) {
     mutableStateOf(WebViewSafety.shouldPreferNativeFallback())
@@ -130,7 +164,9 @@ fun DocxPcWebViewStage(
   if (useNativeFallback) {
     DocxNativeComposeFallbackView(
       doc = doc,
-      isDarkTheme = isDarkTheme,
+      isDarkTheme = readingTheme == DocxReadingTheme.DARK,
+      readingTheme = readingTheme,
+      lineSpacingScale = lineSpacingScale,
       zoomInSignal = zoomInSignal,
       zoomOutSignal = zoomOutSignal,
       resetZoomSignal = resetZoomSignal,
@@ -140,15 +176,18 @@ fun DocxPcWebViewStage(
       jumpHeadingSignal = jumpHeadingSignal,
       modifier = modifier,
       onZoomChanged = latestZoomChanged,
+      onZoomGestureActive = latestZoomGestureActive,
       onSearchStatus = latestSearchStatus,
     )
     return
   }
 
-  val htmlContent = remember(doc, isDarkTheme) {
+  val htmlContent = remember(doc, readingTheme, lineSpacingScale) {
     DocxPcHtmlRenderer.renderDocumentHtml(
       doc = doc,
-      isDarkTheme = isDarkTheme,
+      isDarkTheme = readingTheme == DocxReadingTheme.DARK,
+      readingTheme = readingTheme,
+      lineSpacingScale = lineSpacingScale,
     )
   }
   val htmlRef = remember { AtomicReference(htmlContent) }
@@ -224,8 +263,38 @@ fun DocxPcWebViewStage(
     }
   }
 
-  val stageBgColor = remember(isDarkTheme) {
-    if (isDarkTheme) AndroidColor.parseColor("#0F172A") else AndroidColor.WHITE
+  LaunchedEffect(jumpScrollYSignal) {
+    val (sig, targetY) = jumpScrollYSignal
+    if (sig > 0 && targetY >= 0) {
+      runCatching {
+        webViewRef?.evaluateJavascript("window.scrollToSavedY && window.scrollToSavedY($targetY);", null)
+      }
+    }
+  }
+
+  LaunchedEffect(printDocumentSignal) {
+    if (printDocumentSignal > 0) {
+      val wv = webViewRef ?: return@LaunchedEffect
+      runCatching {
+        val printManager = context.getSystemService(Context.PRINT_SERVICE) as? PrintManager
+        val jobName = "EduOffice_${doc.title}"
+        val printAdapter = wv.createPrintDocumentAdapter(jobName)
+        printManager?.print(
+          jobName,
+          printAdapter,
+          PrintAttributes.Builder()
+            .setMediaSize(
+              if (doc.pageSetup.isLandscape) PrintAttributes.MediaSize.ISO_A4.asLandscape()
+              else PrintAttributes.MediaSize.ISO_A4
+            )
+            .build(),
+        )
+      }
+    }
+  }
+
+  val stageBgColor = remember(readingTheme) {
+    runCatching { AndroidColor.parseColor(readingTheme.bgHex) }.getOrDefault(AndroidColor.WHITE)
   }
 
   key(webViewInstanceKey) {
@@ -262,7 +331,9 @@ fun DocxPcWebViewStage(
           addJavascriptInterface(
             DocxJsBridge(
               onZoomChangedCb = { pct -> latestZoomChanged(pct) },
+              onZoomGestureActiveCb = { active -> latestZoomGestureActive(active) },
               onSearchStatusCb = { cur, tot -> latestSearchStatus(cur, tot) },
+              onScrollYChangedCb = { y -> latestScrollYChanged(y) },
             ),
             "AndroidBridge",
           )
@@ -300,6 +371,11 @@ fun DocxPcWebViewStage(
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
+              if (latestInitialScrollY > 0) {
+                runCatching {
+                  view?.evaluateJavascript("window.scrollToSavedY && window.scrollToSavedY($latestInitialScrollY);", null)
+                }
+              }
               if (latestSearchQuery.isNotBlank()) {
                 val qQuoted = JSONObject.quote(latestSearchQuery)
                 runCatching {
@@ -402,6 +478,8 @@ private fun extractBlockSearchableText(block: DocxBlock): String = when (block) 
 private fun DocxNativeComposeFallbackView(
   doc: DocxPcDocument,
   isDarkTheme: Boolean,
+  readingTheme: DocxReadingTheme = if (isDarkTheme) DocxReadingTheme.DARK else DocxReadingTheme.LIGHT,
+  lineSpacingScale: Float = 1.0f,
   zoomInSignal: Int,
   zoomOutSignal: Int,
   resetZoomSignal: Int,
@@ -411,6 +489,7 @@ private fun DocxNativeComposeFallbackView(
   jumpHeadingSignal: Pair<Int, String>,
   modifier: Modifier = Modifier,
   onZoomChanged: (percent: Int) -> Unit,
+  onZoomGestureActive: (active: Boolean) -> Unit = {},
   onSearchStatus: (current: Int, total: Int) -> Unit,
 ) {
   val listState = rememberLazyListState()
@@ -489,18 +568,64 @@ private fun DocxNativeComposeFallbackView(
 
   val activeBlockIdx = matchingBlockIndices.getOrNull(activeHitIndex)
   val zoomFactor = zoomPercent / 100f
-  val paperBg = if (isDarkTheme) Color(0xFF0F172A) else Color.White
-  val defaultTextColor = if (isDarkTheme) Color(0xFFF1F5F9) else Color(0xFF111827)
-  val subtleTextColor = if (isDarkTheme) Color(0xFF94A3B8) else Color(0xFF64748B)
-  val dividerColor = if (isDarkTheme) Color(0xFF334155) else Color(0xFFE2E8F0)
+  val paperBg = when (readingTheme) {
+    DocxReadingTheme.DARK -> Color(0xFF0F172A)
+    DocxReadingTheme.SEPIA -> Color(0xFFFBF0D9)
+    DocxReadingTheme.LIGHT -> Color.White
+  }
+  val defaultTextColor = when (readingTheme) {
+    DocxReadingTheme.DARK -> Color(0xFFF1F5F9)
+    DocxReadingTheme.SEPIA -> Color(0xFF2C221E)
+    DocxReadingTheme.LIGHT -> Color(0xFF111827)
+  }
+  val subtleTextColor = if (readingTheme == DocxReadingTheme.DARK) Color(0xFF94A3B8) else Color(0xFF64748B)
+  val dividerColor = when (readingTheme) {
+    DocxReadingTheme.DARK -> Color(0xFF334155)
+    DocxReadingTheme.SEPIA -> Color(0xFFD9C39E)
+    DocxReadingTheme.LIGHT -> Color(0xFFE2E8F0)
+  }
 
   LazyColumn(
     state = listState,
     modifier = modifier
       .fillMaxSize()
-      .background(paperBg),
+      .background(paperBg)
+      .pointerInput(doc.title) {
+        awaitEachGesture {
+          awaitFirstDown(requireUnconsumed = false)
+          var pinchActive = false
+          try {
+            do {
+              val event = awaitPointerEvent()
+              val pressedCount = event.changes.count { it.pressed }
+              if (pressedCount >= 2) {
+                val zoomChange = event.calculateZoom()
+                val centroidSize = event.calculateCentroidSize(useCurrent = false)
+                if (kotlin.math.abs(zoomChange - 1f) > 0.008f || centroidSize > 16f) {
+                  if (!pinchActive) {
+                    pinchActive = true
+                    onZoomGestureActive(true)
+                  }
+                  zoomPercent = (zoomPercent * zoomChange).toInt().coerceIn(80, 220)
+                  onZoomChanged(zoomPercent)
+                  event.changes.forEach { change ->
+                    if (change.positionChanged()) change.consume()
+                  }
+                }
+              } else if (pinchActive) {
+                pinchActive = false
+                onZoomGestureActive(false)
+              }
+            } while (event.changes.any { it.pressed })
+          } finally {
+            if (pinchActive) {
+              onZoomGestureActive(false)
+            }
+          }
+        }
+      },
     contentPadding = PaddingValues(horizontal = 16.dp, vertical = 14.dp),
-    verticalArrangement = Arrangement.spacedBy(6.dp),
+    verticalArrangement = Arrangement.spacedBy((6f * lineSpacingScale).dp),
   ) {
     if (doc.headers.isNotEmpty()) {
       item(key = "fallback_header") {

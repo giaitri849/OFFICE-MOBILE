@@ -30,6 +30,8 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.rounded.FitScreen
+import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
@@ -71,21 +73,19 @@ import androidx.compose.ui.unit.sp
 import com.example.R
 import com.example.data.model.DocumentType
 import com.example.data.model.OfficeDocument
-import com.example.ui.components.DocumentTypeBadge
-import com.example.ui.components.formatFileSize
-import com.example.ui.editors.ZoomAutoFitBar
-import com.example.ui.editors.twoFingerPinchZoom
-import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
-import kotlinx.coroutines.sync.Mutex
-import kotlinx.coroutines.sync.withLock
-import kotlinx.coroutines.withContext
-import java.io.File
-import kotlin.math.roundToInt
 import com.example.data.util.OfficeXmlCodec
 import com.example.data.util.WordParagraph
+import com.example.ui.components.DocumentTypeBadge
+import com.example.ui.components.formatFileSize
+import com.example.ui.editors.PdfPcViewerStage
+import com.example.ui.editors.PdfReaderMode
 import com.example.ui.editors.WordTableBlock
+import com.example.ui.editors.ZoomAutoFitBar
+import com.example.ui.editors.twoFingerPinchZoom
 import com.example.ui.theme.OfficeFontRegistry
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
+import java.io.File
 
 sealed interface LocalContentState {
   data object Loading : LocalContentState
@@ -106,45 +106,6 @@ data class SlideItem(
   val bullets: List<String>,
 )
 
-private class PdfSessionRenderer(private val file: File) {
-  private val mutex = Mutex()
-  private var pfd: ParcelFileDescriptor? = null
-  private var renderer: PdfRenderer? = null
-  private var isClosed = false
-
-  suspend fun renderPage(pageIndex: Int, targetWidthPx: Int): Bitmap? = withContext(Dispatchers.IO) {
-    mutex.withLock {
-      if (isClosed) return@withLock null
-      runCatching {
-        if (renderer == null) {
-          val descriptor = ParcelFileDescriptor.open(file, ParcelFileDescriptor.MODE_READ_ONLY)
-          pfd = descriptor
-          renderer = PdfRenderer(descriptor)
-        }
-        val activeRenderer = renderer ?: return@withLock null
-        if (pageIndex !in 0 until activeRenderer.pageCount) return@withLock null
-        activeRenderer.openPage(pageIndex).use { page ->
-          val safeW = targetWidthPx.coerceIn(720, 3000)
-          val aspect = page.height.toFloat() / page.width.toFloat().coerceAtLeast(1f)
-          val safeH = (safeW * aspect).roundToInt().coerceIn(200, 4200)
-          val bitmap = Bitmap.createBitmap(safeW, safeH, Bitmap.Config.ARGB_8888)
-          bitmap.eraseColor(android.graphics.Color.WHITE)
-          page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-          bitmap
-        }
-      }.getOrNull()
-    }
-  }
-
-  fun close() {
-    isClosed = true
-    runCatching { renderer?.close() }
-    runCatching { pfd?.close() }
-    renderer = null
-    pfd = null
-  }
-}
-
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun LocalViewerScreen(
@@ -157,6 +118,7 @@ fun LocalViewerScreen(
   var document by remember(docId) { mutableStateOf<OfficeDocument?>(null) }
   var contentState by remember(docId) { mutableStateOf<LocalContentState>(LocalContentState.Loading) }
   var zoomScale by remember { mutableFloatStateOf(1.0f) }
+  var pdfReaderMode by remember(docId) { mutableStateOf(PdfReaderMode.NORMAL) }
 
   LaunchedEffect(docId) {
     val loaded = loadDocument(docId)
@@ -169,7 +131,7 @@ fun LocalViewerScreen(
   }
 
   val isPdfState = contentState is LocalContentState.PdfDocumentState
-  val maxZoomForContent = if (isPdfState) 4.0f else 2.0f
+  val maxZoomForContent = if (isPdfState) 5.0f else 2.0f
 
   Scaffold(
     topBar = {
@@ -211,15 +173,52 @@ fun LocalViewerScreen(
           document?.let { doc ->
             IconButton(
               onClick = { onShare(doc) },
-              modifier = Modifier.minimumInteractiveComponentSize(),
+              modifier = Modifier
+                .minimumInteractiveComponentSize()
+                .testTag("local_viewer_share_button"),
             ) {
               Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.action_share))
             }
-            IconButton(
-              onClick = { onOpenWithSystemApp(doc) },
-              modifier = Modifier.minimumInteractiveComponentSize(),
-            ) {
-              Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Mở bằng ứng dụng khác")
+            if (isPdfState) {
+              IconButton(
+                onClick = { pdfReaderMode = PdfReaderMode.NORMAL },
+                modifier = Modifier
+                  .minimumInteractiveComponentSize()
+                  .testTag("pdf_mode_normal_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.PictureAsPdf,
+                  contentDescription = "Đọc bình thường",
+                  tint = if (pdfReaderMode == PdfReaderMode.NORMAL) {
+                    MaterialTheme.colorScheme.primary
+                  } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                  },
+                )
+              }
+              IconButton(
+                onClick = { pdfReaderMode = PdfReaderMode.FIT_SCREEN },
+                modifier = Modifier
+                  .minimumInteractiveComponentSize()
+                  .testTag("pdf_mode_fit_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.Rounded.FitScreen,
+                  contentDescription = "Khớp màn hình",
+                  tint = if (pdfReaderMode == PdfReaderMode.FIT_SCREEN) {
+                    MaterialTheme.colorScheme.primary
+                  } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                  },
+                )
+              }
+            } else {
+              IconButton(
+                onClick = { onOpenWithSystemApp(doc) },
+                modifier = Modifier.minimumInteractiveComponentSize(),
+              ) {
+                Icon(Icons.AutoMirrored.Rounded.OpenInNew, contentDescription = "Mở bằng ứng dụng khác")
+              }
             }
           }
         },
@@ -232,124 +231,37 @@ fun LocalViewerScreen(
         .fillMaxSize()
         .padding(innerPadding),
     ) {
-      BoxWithConstraints(
-        modifier = Modifier
-          .weight(1f)
-          .fillMaxWidth()
-          .twoFingerPinchZoom(currentZoom = zoomScale, maxZoom = maxZoomForContent) { zoomScale = it },
-        contentAlignment = Alignment.TopCenter,
-      ) {
-        val fittedWidth = minOf(maxWidth, 760.dp)
-        val adaptivePadding = (14f / zoomScale.coerceAtLeast(1f)).coerceAtLeast(6f).dp
-        val density = LocalDensity.current
+      val currentState = contentState
+      if (currentState is LocalContentState.PdfDocumentState) {
+        PdfPcViewerStage(
+          docId = docId,
+          file = currentState.file,
+          pageSizes = currentState.pageSizes,
+          readerMode = pdfReaderMode,
+          onReaderModeChange = { pdfReaderMode = it },
+          modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth(),
+        )
+      } else {
+        BoxWithConstraints(
+          modifier = Modifier
+            .weight(1f)
+            .fillMaxWidth()
+            .twoFingerPinchZoom(currentZoom = zoomScale, maxZoom = maxZoomForContent) { zoomScale = it },
+          contentAlignment = Alignment.TopCenter,
+        ) {
+          val fittedWidth = minOf(maxWidth, 760.dp)
+          val adaptivePadding = (14f / zoomScale.coerceAtLeast(1f)).coerceAtLeast(6f).dp
 
-        when (val state = contentState) {
-          LocalContentState.Loading -> {
-            Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-              CircularProgressIndicator()
-            }
-          }
-
-          is LocalContentState.PdfDocumentState -> {
-            val session = remember(state.file.absolutePath) { PdfSessionRenderer(state.file) }
-            DisposableEffect(session) {
-              onDispose { session.close() }
-            }
-
-            // Re-rasterize pages dynamically at crisp DPI when zoom bucket changes; preserves exact vector glyphs without blur or broken fonts.
-            var settledZoomBucket by remember { mutableFloatStateOf(1.0f) }
-            LaunchedEffect(zoomScale) {
-              delay(130)
-              settledZoomBucket = ((zoomScale * 4f).roundToInt() / 4f).coerceIn(1.0f, 4.0f)
-            }
-
-            val baseRenderWidthPx = with(density) { (fittedWidth - 16.dp).toPx().coerceAtLeast(720f) }
-            val targetBitmapWidthPx = (baseRenderWidthPx * settledZoomBucket * 1.25f)
-              .roundToInt()
-              .coerceIn(960, 3000)
-
-            val bitmapCache = remember(state.file.absolutePath) { mutableStateMapOf<Int, Pair<Int, Bitmap>>() }
-            val hScroll = rememberScrollState()
-            val pageCardWidth = (fittedWidth - 16.dp) * zoomScale
-
-            LaunchedEffect(zoomScale) {
-              if (zoomScale <= 1.02f && hScroll.value != 0) {
-                hScroll.scrollTo(0)
+          when (val state = contentState) {
+            LocalContentState.Loading -> {
+              Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+                CircularProgressIndicator()
               }
             }
 
-            Box(
-              modifier = Modifier
-                .fillMaxSize()
-                .horizontalScroll(hScroll, enabled = zoomScale > 1.02f),
-              contentAlignment = Alignment.TopCenter,
-            ) {
-              LazyColumn(
-                modifier = Modifier
-                  .width(maxOf(fittedWidth, pageCardWidth + 24.dp))
-                  .fillMaxSize(),
-                contentPadding = PaddingValues(horizontal = 12.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(12.dp),
-                horizontalAlignment = Alignment.CenterHorizontally,
-              ) {
-                itemsIndexed(state.pageSizes) { index, (origW, origH) ->
-                  val aspect = origW.toFloat() / origH.toFloat().coerceAtLeast(1f)
-                  val cachedEntry = bitmapCache[index]
-
-                  LaunchedEffect(index, targetBitmapWidthPx) {
-                    val existingW = bitmapCache[index]?.first ?: 0
-                    val diffRatio = if (existingW == 0) 1f else kotlin.math.abs(existingW - targetBitmapWidthPx).toFloat() / existingW
-                    if (existingW == 0 || diffRatio > 0.16f) {
-                      val rendered = session.renderPage(index, targetBitmapWidthPx)
-                      if (rendered != null) {
-                        bitmapCache[index] = targetBitmapWidthPx to rendered
-                      }
-                    }
-                  }
-
-                  Surface(
-                    shape = RoundedCornerShape(10.dp),
-                    shadowElevation = 2.dp,
-                    color = Color.White,
-                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                    modifier = Modifier.width(pageCardWidth),
-                  ) {
-                    Column {
-                      if (cachedEntry != null) {
-                        Image(
-                          bitmap = cachedEntry.second.asImageBitmap(),
-                          contentDescription = "Trang PDF ${index + 1}",
-                          contentScale = ContentScale.FillWidth,
-                          filterQuality = FilterQuality.High,
-                          modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(aspect),
-                        )
-                      } else {
-                        Box(
-                          modifier = Modifier
-                            .fillMaxWidth()
-                            .aspectRatio(aspect)
-                            .background(Color.White),
-                          contentAlignment = Alignment.Center,
-                        ) {
-                          CircularProgressIndicator(strokeWidth = 2.dp)
-                        }
-                      }
-                      Text(
-                        text = "Trang ${index + 1} / ${state.pageSizes.size} • ${(zoomScale * 100).toInt()}%",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier
-                          .align(Alignment.End)
-                          .padding(horizontal = 12.dp, vertical = 6.dp),
-                      )
-                    }
-                  }
-                }
-              }
-            }
-          }
+            is LocalContentState.PdfDocumentState -> Unit
 
           is LocalContentState.CsvTable -> {
             val vScroll = rememberScrollState()
@@ -652,8 +564,9 @@ fun LocalViewerScreen(
           }
         }
       }
+      }
 
-      if (contentState !is LocalContentState.Loading && contentState !is LocalContentState.ExternalOnly) {
+      if (!isPdfState && contentState !is LocalContentState.Loading && contentState !is LocalContentState.ExternalOnly) {
         Surface(
           color = MaterialTheme.colorScheme.surface,
           tonalElevation = 2.dp,
@@ -667,7 +580,7 @@ fun LocalViewerScreen(
             verticalAlignment = Alignment.CenterVertically,
           ) {
             Text(
-              text = if (isPdfState) "Thu phóng PDF sắc nét" else "Tự động khớp màn hình",
+              text = "Tự động khớp màn hình",
               style = MaterialTheme.typography.bodySmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               maxLines = 1,

@@ -1,5 +1,6 @@
 package com.example.data.util
 
+import androidx.annotation.Keep
 import java.math.BigDecimal
 import java.math.RoundingMode
 import java.text.DecimalFormat
@@ -12,11 +13,13 @@ import java.util.TimeZone
  * Pure-Kotlin OOXML Excel (.xlsx) data models for read-only PC-layout rendering.
  * Zero Apache POI or java.awt.* dependencies.
  */
+@Keep
 data class XlsxBorderEdge(
   val style: String = "thin", // thin, medium, thick, dashed, dotted, double
   val colorHex: String = "#D1D5DB",
 )
 
+@Keep
 data class XlsxCellStyle(
   val fontFamily: String? = null,
   val fontSizePt: Float = 11f,
@@ -38,6 +41,7 @@ data class XlsxCellStyle(
   val indentLevel: Int = 0,
 )
 
+@Keep
 data class XlsxCell(
   val row: Int, // 0-based
   val col: Int, // 0-based
@@ -50,6 +54,7 @@ data class XlsxCell(
   val isForceText: Boolean = false,
 )
 
+@Keep
 data class XlsxMergeRegion(
   val startRow: Int,
   val startCol: Int,
@@ -60,6 +65,38 @@ data class XlsxMergeRegion(
   val colSpan: Int get() = (endCol - startCol + 1).coerceAtLeast(1)
 }
 
+@Keep
+enum class XlsxConditionalOperator(val labelVi: String) {
+  GREATER_THAN("Lớn hơn (>)"),
+  LESS_THAN("Nhỏ hơn (<)"),
+  EQUAL("Bằng (=)"),
+  CONTAINS_TEXT("Chứa chữ"),
+  DUPLICATE_VALUES("Tô màu giá trị trùng lặp"),
+}
+
+@Keep
+data class XlsxConditionalFormatRule(
+  val minRow: Int,
+  val minCol: Int,
+  val maxRow: Int,
+  val maxCol: Int,
+  val operator: XlsxConditionalOperator,
+  val thresholdText: String = "",
+  val fillColorHex: String = "#FEF08A",
+  val textColorHex: String = "#991B1B",
+)
+
+@Keep
+data class XlsxQuickRangeStats(
+  val nonEmptyCount: Int,
+  val numericCount: Int,
+  val sumFormatted: String?,
+  val avgFormatted: String?,
+  val minFormatted: String?,
+  val maxFormatted: String?,
+)
+
+@Keep
 data class XlsxWorksheet(
   val name: String,
   val sheetIndex: Int,
@@ -79,8 +116,11 @@ data class XlsxWorksheet(
   val tabColorHex: String? = null,
   val autoFilterRow: Int? = null,
   val activeColumnFilters: Map<Int, Set<String>> = emptyMap(),
+  val cellNotes: Map<String, String> = emptyMap(), // Cell address e.g. "B3" -> Note text
+  val conditionalRules: List<XlsxConditionalFormatRule> = emptyList(),
 )
 
+@Keep
 data class XlsxWorkbookDocument(
   val title: String,
   val sheets: List<XlsxWorksheet>,
@@ -89,6 +129,7 @@ data class XlsxWorkbookDocument(
   val originalStyleCount: Int = styles.size,
 )
 
+@Keep
 sealed interface XlsxParseResult {
   data class Success(val workbook: XlsxWorkbookDocument) : XlsxParseResult
   data class LegacyXls(val message: String) : XlsxParseResult

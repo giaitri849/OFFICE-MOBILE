@@ -531,13 +531,15 @@ object PptxHtmlRenderer {
     val idAttrs = buildElementIdentityAttrs(el)
     val posterUrl = if (el.mediaFileName.isNotBlank()) "$LOCAL_MEDIA_PREFIX${escapeAttr(el.mediaFileName)}" else ""
 
-    // Embedded Video element
+    // Embedded Video element (tapping launches hardware-accelerated native VideoView/MediaPlayer overlay)
     if (el.mediaKind == "video" && !el.mediaSourceFileName.isNullOrBlank()) {
       val videoUrl = "$LOCAL_MEDIA_PREFIX${escapeAttr(el.mediaSourceFileName)}"
+      val safeFileArg = escapeAttr(el.mediaSourceFileName).replace("'", "")
       val posterAttr = if (posterUrl.isNotEmpty()) """ poster="$posterUrl"""" else ""
       val controlsAttr = if (isInteractiveSlideshow) "" else ""
-      val badge = """<div class="media-badge media-play-btn" data-media-toggle="${escapeAttr(el.spid)}" style="position:absolute;right:10px;bottom:10px;background:rgba(15,23,42,0.78);color:#fff;border-radius:999px;padding:6px 12px;font-size:13px;font-weight:700;display:flex;align-items:center;gap:5px;pointer-events:auto;">&#9654; Video</div>"""
-      return """<div class="el-box media-box media-video-box"$idAttrs data-media-kind="video" style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; overflow:hidden; background:#000; $borderRadius $borderCss $transform"><video class="pptx-media-video" data-media-spid="${escapeAttr(el.spid)}" src="$videoUrl"$posterAttr playsinline preload="metadata"$controlsAttr style="width:100%;height:100%;object-fit:contain;display:block;"></video>$badge</div>"""
+      val nativeClickJs = "event.stopPropagation();if(window.AndroidBridge&&window.AndroidBridge.onPlayEmbeddedVideo){window.AndroidBridge.onPlayEmbeddedVideo('$safeFileArg',${el.loop},${el.mute});}"
+      val badge = """<div class="media-badge media-play-btn" data-media-toggle="${escapeAttr(el.spid)}" onclick="$nativeClickJs" style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:rgba(15,23,42,0.82);color:#fff;border:2px solid rgba(255,255,255,0.75);border-radius:999px;padding:10px 18px;font-size:15px;font-weight:700;display:flex;align-items:center;gap:6px;pointer-events:auto;cursor:pointer;">&#9654; Phát Video</div>"""
+      return """<div class="el-box media-box media-video-box"$idAttrs data-media-kind="video" onclick="$nativeClickJs" style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; overflow:hidden; background:#000; cursor:pointer; $borderRadius $borderCss $transform"><video class="pptx-media-video" data-media-spid="${escapeAttr(el.spid)}" src="$videoUrl"$posterAttr playsinline preload="metadata"$controlsAttr style="width:100%;height:100%;object-fit:contain;display:block;pointer-events:none;"></video>$badge</div>"""
     }
 
     // Embedded Audio element

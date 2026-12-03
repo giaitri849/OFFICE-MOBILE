@@ -1,11 +1,41 @@
 package com.example.data.util
 
+import androidx.annotation.Keep
+import kotlin.math.ceil
 import kotlin.math.roundToInt
+
+@Keep
+enum class DocxReadingTheme(val labelVi: String, val bgHex: String, val textHex: String, val borderHex: String) {
+  LIGHT("Sáng (Trắng)", "#FFFFFF", "#111827", "#E2E8F0"),
+  SEPIA("Giấy vàng (Sepia)", "#FBF0D9", "#2C221E", "#D9C39E"),
+  DARK("Ban đêm", "#0F172A", "#F1F5F9", "#334155"),
+}
+
+@Keep
+data class DocxBookmarkNote(
+  val id: String,
+  val anchorId: String,
+  val titleSnippet: String,
+  val note: String,
+  val scrollY: Int = 0,
+  val createdAtMillis: Long = System.currentTimeMillis(),
+)
+
+@Keep
+data class DocxDocumentStats(
+  val estimatedPages: Int,
+  val wordCount: Int,
+  val charCountWithSpaces: Int,
+  val charCountNoSpaces: Int,
+  val paragraphCount: Int,
+  val tableCount: Int,
+)
 
 /**
  * Pure-Kotlin OOXML Word (.docx) data models for Microsoft Word PC Layout & Mobile Reflow rendering.
  * Zero Apache POI, docx4j, or java.awt.* dependencies.
  */
+@Keep
 data class DocxPageSetup(
   val pageWidthPx: Int = DEFAULT_A4_WIDTH_PX,
   val pageHeightPx: Int = DEFAULT_A4_HEIGHT_PX,
@@ -39,6 +69,7 @@ data class DocxPageSetup(
   }
 }
 
+@Keep
 data class DocxBorderEdge(
   val style: String = "none", // none, nil, single, double, dashed, dotted, thick
   val widthPx: Float = 1f,
@@ -50,6 +81,7 @@ data class DocxBorderEdge(
       style.isBlank()
 }
 
+@Keep
 data class DocxBorders(
   val top: DocxBorderEdge? = null,
   val right: DocxBorderEdge? = null,
@@ -59,6 +91,7 @@ data class DocxBorders(
   val insideV: DocxBorderEdge? = null,
 )
 
+@Keep
 data class DocxEmbeddedImage(
   val mediaFileName: String,
   val widthPx: Int,
@@ -66,6 +99,7 @@ data class DocxEmbeddedImage(
   val altText: String = "",
 )
 
+@Keep
 data class DocxTextRun(
   val text: String = "",
   val fontFamily: String? = null,
@@ -85,10 +119,12 @@ data class DocxTextRun(
   val image: DocxEmbeddedImage? = null,
 )
 
+@Keep
 sealed interface DocxBlock {
   val id: String
 }
 
+@Keep
 data class DocxParagraphBlock(
   override val id: String,
   val styleId: String? = null,
@@ -120,6 +156,7 @@ data class DocxParagraphBlock(
   }.trim()
 }
 
+@Keep
 data class DocxTableCell(
   val colSpan: Int = 1,
   val rowSpan: Int = 1,
@@ -131,12 +168,14 @@ data class DocxTableCell(
   val isVerticalMergeContinue: Boolean = false,
 )
 
+@Keep
 data class DocxTableRow(
   val cells: List<DocxTableCell> = emptyList(),
   val isHeaderRow: Boolean = false,
   val minHeightPx: Int? = null,
 )
 
+@Keep
 data class DocxTableBlock(
   override val id: String,
   val alignment: String = "left", // left, center, right
@@ -150,12 +189,14 @@ data class DocxTableBlock(
   val rows: List<DocxTableRow> = emptyList(),
 ) : DocxBlock
 
+@Keep
 data class DocxHeadingTocItem(
   val anchorId: String,
   val level: Int, // 1..3
   val title: String,
 )
 
+@Keep
 data class DocxPcDocument(
   val title: String,
   val pageSetup: DocxPageSetup = DocxPageSetup(),
@@ -164,11 +205,99 @@ data class DocxPcDocument(
   val blocks: List<DocxBlock> = emptyList(),
   val headings: List<DocxHeadingTocItem> = emptyList(),
   val mediaCacheDirPath: String? = null,
-)
+) {
+  fun extractFullPlainText(): String {
+    val sb = StringBuilder()
+    fun appendBlock(block: DocxBlock) {
+      when (block) {
+        is DocxParagraphBlock -> {
+          val text = block.plainText()
+          if (text.isNotEmpty()) {
+            if (sb.isNotEmpty()) sb.append('\n')
+            sb.append(text)
+          }
+        }
+        is DocxTableBlock -> {
+          for (row in block.rows) {
+            val rowText = row.cells
+              .filter { !it.isVerticalMergeContinue }
+              .joinToString(" | ") { cell ->
+                cell.blocks.filterIsInstance<DocxParagraphBlock>()
+                  .map { it.plainText() }
+                  .filter { it.isNotEmpty() }
+                  .joinToString(" ")
+              }.trim()
+            if (rowText.isNotEmpty()) {
+              if (sb.isNotEmpty()) sb.append('\n')
+              sb.append(rowText)
+            }
+          }
+        }
+      }
+    }
+    blocks.forEach { appendBlock(it) }
+    return sb.toString()
+  }
 
+  fun computeStats(): DocxDocumentStats {
+    var paraCount = 0
+    var tableCount = 0
+    var explicitPageBreaks = 0
+    val allTextBuilder = StringBuilder()
+
+    fun walk(blk: DocxBlock) {
+      when (blk) {
+        is DocxParagraphBlock -> {
+          val t = blk.plainText()
+          if (t.isNotEmpty()) {
+            paraCount++
+            if (allTextBuilder.isNotEmpty()) allTextBuilder.append(' ')
+            allTextBuilder.append(t)
+          }
+          explicitPageBreaks += blk.runs.count { it.isPageBreak }
+        }
+        is DocxTableBlock -> {
+          tableCount++
+          for (row in blk.rows) {
+            for (cell in row.cells) {
+              if (!cell.isVerticalMergeContinue) {
+                cell.blocks.forEach { walk(it) }
+              }
+            }
+          }
+        }
+      }
+    }
+
+    blocks.forEach { walk(it) }
+    val fullText = allTextBuilder.toString()
+    val words = fullText.trim()
+      .split(Regex("\\s+"))
+      .count { it.isNotEmpty() }
+    val charsWithSpaces = fullText.length
+    val charsNoSpaces = fullText.count { !it.isWhitespace() }
+    val estimatedByWords = ceil((words + tableCount * 35).coerceAtLeast(1) / 320.0).toInt()
+    val estimatedPages = maxOf(1, explicitPageBreaks + 1, estimatedByWords)
+
+    return DocxDocumentStats(
+      estimatedPages = estimatedPages,
+      wordCount = words,
+      charCountWithSpaces = charsWithSpaces,
+      charCountNoSpaces = charsNoSpaces,
+      paragraphCount = paraCount,
+      tableCount = tableCount,
+    )
+  }
+}
+
+@Keep
 sealed interface DocxParseResult {
+  @Keep
   data class Success(val document: DocxPcDocument) : DocxParseResult
+  @Keep
   data class LegacyDoc(val message: String) : DocxParseResult
+  @Keep
   data class InvalidOrHtml(val message: String, val looksLikeHtml: Boolean) : DocxParseResult
+  @Keep
   data class Error(val message: String) : DocxParseResult
 }

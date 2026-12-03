@@ -1,11 +1,13 @@
 package com.example.data.util
 
+import androidx.annotation.Keep
 import kotlin.math.roundToInt
 
 /**
  * Pure-Kotlin OOXML (.pptx) layout models preserving exact PC coordinates in EMU,
  * theme color inheritance, backgrounds, shapes, tables, images, speaker notes, and transitions.
  */
+@Keep
 object EmuMetrics {
   const val EMU_PER_INCH: Double = 914400.0
   const val EMU_PER_PT: Double = 12700.0
@@ -186,6 +188,7 @@ data class PptxShapeElement(
   val wordWrap: Boolean = true,
 ) : PptxElement
 
+@Keep
 data class PptxImageElement(
   override val spid: String = "",
   override val name: String = "",
@@ -207,6 +210,9 @@ data class PptxImageElement(
   val strokeWidthPt: Float = 0f,
   val mediaKind: String? = null, // "audio" | "video" | null
   val mediaSourceFileName: String? = null,
+  val autoPlay: Boolean = false,
+  val loop: Boolean = false,
+  val mute: Boolean = false,
 ) : PptxElement
 
 data class PptxCellBorder(
@@ -253,6 +259,7 @@ data class PptxTableElement(
   val bandRows: Boolean = true,
 ) : PptxElement
 
+@Keep
 data class PptxSlidePage(
   val slideNumber: Int,
   val background: PptxBackground = PptxBackground.Solid("#FFFFFF"),
@@ -264,6 +271,7 @@ data class PptxSlidePage(
   val timeline: PptxSlideTimeline = PptxSlideTimeline(),
 )
 
+@Keep
 data class PptxDeckDocument(
   val slideWidthEmu: Long = EmuMetrics.DEFAULT_WIDTH_16_9_EMU,
   val slideHeightEmu: Long = EmuMetrics.DEFAULT_HEIGHT_16_9_EMU,

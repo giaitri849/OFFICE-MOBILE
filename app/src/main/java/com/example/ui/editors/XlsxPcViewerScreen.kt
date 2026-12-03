@@ -205,9 +205,17 @@ fun XlsxPcViewerScreen(
   var showHeadings by remember(workbook, sessionId) { mutableStateOf(true) }
   var showFormulas by remember(workbook, sessionId) { mutableStateOf(false) }
 
-  // Active sheet & progressive row loading
+  // Active sheet & progressive row loading (with automatic per-file last sheet/cell restoration)
+  val positionPrefs = remember(context) {
+    context.getSharedPreferences("edu_office_xlsx_pos_prefs", Context.MODE_PRIVATE)
+  }
+  val posSheetKey = remember(sessionId) { "last_sheet_$sessionId" }
+  val posRowKey = remember(sessionId) { "last_row_$sessionId" }
+  val posColKey = remember(sessionId) { "last_col_$sessionId" }
+
   var activeSheetIdx by remember(workbook, sessionId) {
-    mutableIntStateOf(initialActiveSheetIndex.coerceIn(0, (workbook.sheets.size - 1).coerceAtLeast(0)))
+    val savedSheet = if (initialActiveSheetIndex > 0) initialActiveSheetIndex else positionPrefs.getInt(posSheetKey, 0)
+    mutableIntStateOf(savedSheet.coerceIn(0, (workbook.sheets.size - 1).coerceAtLeast(0)))
   }
   val safeSheetIdx = activeSheetIdx.coerceIn(0, (workingWorkbook.sheets.size - 1).coerceAtLeast(0))
   val activeSheet = workingWorkbook.sheets[safeSheetIdx]
@@ -216,13 +224,26 @@ fun XlsxPcViewerScreen(
   val visibleRowLimit = loadedRowsBySheet[safeSheetIdx] ?: XlsxPcHtmlRenderer.initialVisibleRowsFor(activeSheet)
 
   // Selection & Formula bar state
-  var selectionRange by remember(workbook, safeSheetIdx) { mutableStateOf(XlsxRange(0, 0, 0, 0)) }
+  var selectionRange by remember(workbook, safeSheetIdx) {
+    val savedR = positionPrefs.getInt(posRowKey, 0).coerceIn(0, (activeSheet.rowCount - 1).coerceAtLeast(0))
+    val savedC = positionPrefs.getInt(posColKey, 0).coerceIn(0, (activeSheet.colCount - 1).coerceAtLeast(0))
+    mutableStateOf(XlsxRange(savedR, savedC, savedR, savedC))
+  }
   var rangeSelectMode by remember(workbook, safeSheetIdx) { mutableStateOf(false) }
   var selectedAddress by remember(workbook, safeSheetIdx) { mutableStateOf("A1") }
   var selectedFormula by remember(workbook, safeSheetIdx) { mutableStateOf("") }
   var selectedDisplay by remember(workbook, safeSheetIdx) { mutableStateOf("") }
   var formulaBarDraft by remember(workbook, safeSheetIdx) { mutableStateOf("") }
   var lastPickedFormulaRef by remember(workbook, safeSheetIdx) { mutableStateOf<String?>(null) }
+
+  // Persist last active sheet & selected cell automatically
+  LaunchedEffect(safeSheetIdx, selectionRange.startRow, selectionRange.startCol) {
+    positionPrefs.edit()
+      .putInt(posSheetKey, safeSheetIdx)
+      .putInt(posRowKey, selectionRange.startRow)
+      .putInt(posColKey, selectionRange.startCol)
+      .apply()
+  }
 
   // Tracked scroll coordinates per sheet
   var lastScrollX by remember(workbook, safeSheetIdx) {
@@ -256,8 +277,18 @@ fun XlsxPcViewerScreen(
   var findReplaceMatches by remember { mutableStateOf<List<XlsxFindMatch>>(emptyList()) }
   var findReplaceMatchIdx by remember { mutableIntStateOf(0) }
   var showExportPdfDialog by remember { mutableStateOf(false) }
+  var showConditionalFormatDialog by remember { mutableStateOf(false) }
+  var showCellNoteDialog by remember { mutableStateOf(false) }
   var showUnsavedExitDialog by remember { mutableStateOf(false) }
   var exitAfterSave by remember { mutableStateOf(false) }
+
+  val primaryCellAddr = remember(selectionRange.startRow, selectionRange.startCol) {
+    "${XlsxPcParser.colIndexToLetters(selectionRange.startCol)}${selectionRange.startRow + 1}".uppercase(Locale.US)
+  }
+  val activeCellNote = activeSheet.cellNotes[primaryCellAddr]
+  val quickRangeStats = remember(activeSheet, selectionRange) {
+    XlsxEditEngine.computeRangeQuickStats(activeSheet, selectionRange)
+  }
 
   // Sync formula bar with selected cell whenever workbook or selection changes
   LaunchedEffect(workingWorkbook, safeSheetIdx, selectionRange.startRow, selectionRange.startCol) {
@@ -1127,6 +1158,9 @@ fun XlsxPcViewerScreen(
             onSaveDirect = { performDirectSave(exitAfter = false) },
             onSaveAs = { launchSaveAsPicker() },
             onOpenExportPdf = { showExportPdfDialog = true },
+            hasActiveCellNote = !activeCellNote.isNullOrBlank(),
+            onOpenConditionalFormatting = { showConditionalFormatDialog = true },
+            onOpenCellNote = { showCellNoteDialog = true },
           )
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
         }
@@ -1420,6 +1454,109 @@ fun XlsxPcViewerScreen(
               imageVector = Icons.Rounded.Edit,
               contentDescription = "Bật chế độ chỉnh sửa Excel",
             )
+          }
+        }
+      }
+
+      // 4b. Cell Note Preview Strip (when active cell has a note)
+      AnimatedVisibility(visible = !activeCellNote.isNullOrBlank()) {
+        Surface(
+          color = Color(0xFFFEF9C3),
+          modifier = Modifier
+            .fillMaxWidth()
+            .clickable { showCellNoteDialog = true }
+            .testTag("xlsx_pc_cell_note_banner"),
+        ) {
+          Row(
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(horizontal = 10.dp, vertical = 5.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween,
+          ) {
+            Text(
+              text = "Ghi chú ô $primaryCellAddr: ${activeCellNote.orEmpty()}",
+              style = MaterialTheme.typography.labelSmall,
+              color = Color(0xFF854D0E),
+              fontWeight = FontWeight.SemiBold,
+              maxLines = 1,
+              overflow = TextOverflow.Ellipsis,
+              modifier = Modifier.weight(1f),
+            )
+            Text(
+              text = if (isEditMode) "Chạm để sửa" else "Xem",
+              style = MaterialTheme.typography.labelSmall,
+              fontWeight = FontWeight.Bold,
+              color = ExcelPcGreen,
+              modifier = Modifier.padding(start = 8.dp),
+            )
+          }
+        }
+      }
+
+      // 4c. Live PC Excel Quick Status Bar (Tổng | Trung bình | Đếm | Min | Max) when selecting >= 2 cells
+      AnimatedVisibility(visible = quickRangeStats != null) {
+        quickRangeStats?.let { stats ->
+          Surface(
+            color = ExcelPcGreen,
+            contentColor = Color.White,
+            modifier = Modifier
+              .fillMaxWidth()
+              .testTag("xlsx_pc_quick_status_bar"),
+          ) {
+            Row(
+              modifier = Modifier
+                .fillMaxWidth()
+                .horizontalScroll(rememberScrollState())
+                .padding(horizontal = 10.dp, vertical = 5.dp),
+              verticalAlignment = Alignment.CenterVertically,
+              horizontalArrangement = Arrangement.spacedBy(12.dp),
+            ) {
+              Text(
+                text = "Vùng ${selectionRange.toRefLabel()}",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Bold,
+                color = Color(0xFFBBF7D0),
+              )
+              if (stats.sumFormatted != null) {
+                Text(
+                  text = "Tổng (Sum): ${stats.sumFormatted}",
+                  fontSize = 11.5.sp,
+                  fontWeight = FontWeight.Bold,
+                  color = Color.White,
+                )
+              }
+              if (stats.avgFormatted != null) {
+                Text(
+                  text = "Trung bình (Avg): ${stats.avgFormatted}",
+                  fontSize = 11.5.sp,
+                  fontWeight = FontWeight.Medium,
+                  color = Color.White,
+                )
+              }
+              Text(
+                text = "Số ô (Count): ${stats.nonEmptyCount}",
+                fontSize = 11.5.sp,
+                fontWeight = FontWeight.Medium,
+                color = Color.White,
+              )
+              if (stats.minFormatted != null) {
+                Text(
+                  text = "Min: ${stats.minFormatted}",
+                  fontSize = 11.5.sp,
+                  fontWeight = FontWeight.Medium,
+                  color = Color.White,
+                )
+              }
+              if (stats.maxFormatted != null) {
+                Text(
+                  text = "Max: ${stats.maxFormatted}",
+                  fontSize = 11.5.sp,
+                  fontWeight = FontWeight.Medium,
+                  color = Color.White,
+                )
+              }
+            }
           }
         }
       }
@@ -1816,6 +1953,58 @@ fun XlsxPcViewerScreen(
           onSessionsChanged()
           onBack()
         }
+      },
+    )
+  }
+
+  if (showConditionalFormatDialog) {
+    XlsxConditionalFormattingDialog(
+      selectionRange = selectionRange,
+      onDismiss = { showConditionalFormatDialog = false },
+      onApplyRule = { operator, thresholdText, fillHex, textHex ->
+        showConditionalFormatDialog = false
+        applyWorkbookMutation { wb ->
+          XlsxEditEngine.applyConditionalFormattingRule(
+            workbook = wb,
+            sheetIndex = safeSheetIdx,
+            range = selectionRange,
+            operator = operator,
+            valueText = thresholdText,
+            fillColorHex = fillHex,
+            textColorHex = textHex,
+          )
+        }
+        Toast.makeText(
+          context,
+          "Đã áp dụng định dạng có điều kiện cho vùng ${selectionRange.toRefLabel()}",
+          Toast.LENGTH_SHORT,
+        ).show()
+      },
+    )
+  }
+
+  if (showCellNoteDialog) {
+    XlsxCellNoteDialog(
+      cellAddress = primaryCellAddr,
+      initialNote = activeCellNote.orEmpty(),
+      isEditMode = isEditMode,
+      onDismiss = { showCellNoteDialog = false },
+      onSaveNote = { newNote ->
+        showCellNoteDialog = false
+        applyWorkbookMutation { wb ->
+          XlsxEditEngine.setCellNote(
+            workbook = wb,
+            sheetIndex = safeSheetIdx,
+            row = selectionRange.startRow,
+            col = selectionRange.startCol,
+            noteText = newNote,
+          )
+        }
+        Toast.makeText(
+          context,
+          if (newNote.isNullOrBlank()) "Đã xóa ghi chú ô $primaryCellAddr" else "Đã lưu ghi chú ô $primaryCellAddr",
+          Toast.LENGTH_SHORT,
+        ).show()
       },
     )
   }

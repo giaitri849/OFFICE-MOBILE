@@ -38,6 +38,9 @@ interface RecentDocumentDao {
   @Query("DELETE FROM recent_documents WHERE id = :id")
   suspend fun deleteById(id: String)
 
+  @Query("DELETE FROM recent_documents WHERE isSample = 1 OR id LIKE 'sample_%' OR id LIKE 'recent_sample_%'")
+  suspend fun deleteAllSamples()
+
   @Query("UPDATE recent_documents SET localOfflinePath = NULL WHERE isSample = 0")
   suspend fun clearAllOfflinePaths()
 }

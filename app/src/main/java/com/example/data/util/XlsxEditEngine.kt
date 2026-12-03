@@ -1320,6 +1320,183 @@ object XlsxEditEngine {
     return replaceSheet(workbook, sheetIndex, updated)
   }
 
+  /**
+   * Sets or removes a Cell Note / Comment (Ghi chú ô) at [row], [col].
+   */
+  fun setCellNote(
+    workbook: XlsxWorkbookDocument,
+    sheetIndex: Int,
+    row: Int,
+    col: Int,
+    noteText: String?,
+  ): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices || row < 0 || col < 0) return workbook
+    val sheet = workbook.sheets[sheetIndex]
+    val addr = "${XlsxPcParser.colIndexToLetters(col)}${row + 1}".uppercase(Locale.US)
+    val nextNotes = sheet.cellNotes.toMutableMap()
+    val clean = noteText?.trim().orEmpty()
+    if (clean.isEmpty()) {
+      nextNotes.remove(addr)
+    } else {
+      nextNotes[addr] = clean
+    }
+    return replaceSheet(workbook, sheetIndex, sheet.copy(cellNotes = nextNotes))
+  }
+
+  /**
+   * Applies a Conditional Formatting rule (Định dạng có điều kiện) across [range],
+   * highlighting matching cells with [fillColorHex] and [textColorHex].
+   */
+  fun applyConditionalFormattingRule(
+    workbook: XlsxWorkbookDocument,
+    sheetIndex: Int,
+    range: XlsxRange,
+    operator: XlsxConditionalOperator,
+    valueText: String,
+    fillColorHex: String = "#FEF08A",
+    textColorHex: String = "#991B1B",
+  ): XlsxWorkbookDocument {
+    if (sheetIndex !in workbook.sheets.indices) return workbook
+    val sheet = workbook.sheets[sheetIndex]
+    val nextCellsByRow = copyCellsMap(sheet.cellsByRow)
+    val nextStyles = workbook.styles.toMutableList()
+
+    // For DUPLICATE_VALUES, count occurrences of non-blank normalized values in range
+    val duplicateCounts = HashMap<String, Int>()
+    if (operator == XlsxConditionalOperator.DUPLICATE_VALUES) {
+      for (r in range.minRow..range.maxRow) {
+        for (c in range.minCol..range.maxCol) {
+          val cell = sheet.cellsByRow[r]?.get(c) ?: continue
+          val key = cell.displayText.trim().lowercase(Locale.getDefault())
+          if (key.isNotEmpty()) {
+            duplicateCounts[key] = (duplicateCounts[key] ?: 0) + 1
+          }
+        }
+      }
+    }
+
+    val thresholdTrim = valueText.trim()
+    val thresholdNum = thresholdTrim.replace(",", "").toDoubleOrNull()
+
+    for (r in range.minRow..range.maxRow) {
+      val rowMap = nextCellsByRow.getOrPut(r) { HashMap() }
+      for (c in range.minCol..range.maxCol) {
+        val cell = rowMap[c] ?: continue
+        val disp = cell.displayText.trim()
+        if (disp.isEmpty() && cell.rawValue.isEmpty()) continue
+        val cellNum = cell.rawValue.toDoubleOrNull() ?: disp.replace(",", "").toDoubleOrNull()
+
+        val matches = when (operator) {
+          XlsxConditionalOperator.GREATER_THAN -> {
+            if (cellNum != null && thresholdNum != null) cellNum > thresholdNum + 1e-12
+            else disp.compareTo(thresholdTrim, ignoreCase = true) > 0
+          }
+          XlsxConditionalOperator.LESS_THAN -> {
+            if (cellNum != null && thresholdNum != null) cellNum < thresholdNum - 1e-12
+            else disp.compareTo(thresholdTrim, ignoreCase = true) < 0
+          }
+          XlsxConditionalOperator.EQUAL -> {
+            if (cellNum != null && thresholdNum != null) kotlin.math.abs(cellNum - thresholdNum) <= 1e-9
+            else disp.equals(thresholdTrim, ignoreCase = true)
+          }
+          XlsxConditionalOperator.CONTAINS_TEXT -> {
+            thresholdTrim.isNotEmpty() && disp.contains(thresholdTrim, ignoreCase = true)
+          }
+          XlsxConditionalOperator.DUPLICATE_VALUES -> {
+            val key = disp.lowercase(Locale.getDefault())
+            key.isNotEmpty() && (duplicateCounts[key] ?: 0) >= 2
+          }
+        }
+
+        if (matches) {
+          val curStyle = nextStyles.getOrElse(cell.styleIndex) { XlsxCellStyle() }
+          val updatedStyle = curStyle.copy(
+            fillColorHex = fillColorHex,
+            textColorHex = textColorHex,
+          )
+          val newStyleIdx = resolveOrAppendStyle(nextStyles, updatedStyle)
+          rowMap[c] = cell.copy(styleIndex = newStyleIdx)
+        }
+      }
+    }
+
+    val rule = XlsxConditionalFormatRule(
+      minRow = range.minRow,
+      minCol = range.minCol,
+      maxRow = range.maxRow,
+      maxCol = range.maxCol,
+      operator = operator,
+      thresholdText = thresholdTrim,
+      fillColorHex = fillColorHex,
+      textColorHex = textColorHex,
+    )
+    val updatedSheet = sheet.copy(
+      cellsByRow = nextCellsByRow,
+      conditionalRules = sheet.conditionalRules + rule,
+    )
+    return replaceSheet(workbook.copy(styles = nextStyles), sheetIndex, updatedSheet)
+  }
+
+  /**
+   * Computes live Quick Status Bar statistics (Sum, Average, Count, Min, Max) for a selected multi-cell range.
+   * Returns null if fewer than 2 cells are selected or all selected cells are empty.
+   */
+  fun computeRangeQuickStats(sheet: XlsxWorksheet, range: XlsxRange): XlsxQuickRangeStats? {
+    val totalSelected = (range.maxRow - range.minRow + 1) * (range.maxCol - range.minCol + 1)
+    if (totalSelected < 2) return null
+
+    var nonEmptyCount = 0
+    var numericCount = 0
+    var sumBd = BigDecimal.ZERO
+    var minBd: BigDecimal? = null
+    var maxBd: BigDecimal? = null
+
+    val maxScanRows = minOf(range.maxRow, range.minRow + 1000)
+    val maxScanCols = minOf(range.maxCol, range.minCol + 128)
+
+    for (r in range.minRow..maxScanRows) {
+      if (r in sheet.hiddenRows) continue
+      val rowMap = sheet.cellsByRow[r] ?: continue
+      for (c in range.minCol..maxScanCols) {
+        if (c in sheet.hiddenCols) continue
+        val cell = rowMap[c] ?: continue
+        if (cell.displayText.isNotBlank() || cell.rawValue.isNotBlank()) {
+          nonEmptyCount++
+          val numCandidate = XlsxNumberFormatter.parseExactBigDecimalOrNull(cell.rawValue)
+            ?: XlsxNumberFormatter.parseExactBigDecimalOrNull(
+              cell.displayText.replace(",", "").replace("₫", "").replace("$", "").replace("%", "").trim(),
+            )
+          if (numCandidate != null && (cell.isNumeric || !cell.isForceText)) {
+            numericCount++
+            sumBd = sumBd.add(numCandidate)
+            if (minBd == null || numCandidate < minBd) minBd = numCandidate
+            if (maxBd == null || numCandidate > maxBd) maxBd = numCandidate
+          }
+        }
+      }
+    }
+
+    if (nonEmptyCount == 0) return null
+
+    val df = java.text.DecimalFormat("#,##0.##", java.text.DecimalFormatSymbols(java.util.Locale.US))
+    val sumStr = if (numericCount > 0) df.format(sumBd) else null
+    val avgStr = if (numericCount > 0) {
+      val avgBd = sumBd.divide(BigDecimal(numericCount), 4, java.math.RoundingMode.HALF_UP)
+      df.format(avgBd.stripTrailingZeros())
+    } else null
+    val minStr = minBd?.let { df.format(it) }
+    val maxStr = maxBd?.let { df.format(it) }
+
+    return XlsxQuickRangeStats(
+      nonEmptyCount = nonEmptyCount,
+      numericCount = numericCount,
+      sumFormatted = sumStr,
+      avgFormatted = avgStr,
+      minFormatted = minStr,
+      maxFormatted = maxStr,
+    )
+  }
+
   // ---- Internal Helpers ----
 
   private fun resolveOrAppendStyle(styles: MutableList<XlsxCellStyle>, candidate: XlsxCellStyle): Int {

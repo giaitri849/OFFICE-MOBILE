@@ -253,7 +253,12 @@ object XlsxPcHtmlRenderer {
             """<span class="filter-btn$activeCls" data-fcol="$c" onclick="event.stopPropagation();window.requestAutoFilter($c)">▾</span>"""
           } else ""
 
-          append("""<td class="$classes" contenteditable="false" data-r="$r" data-c="$c" data-a="$addr"$formulaAttr$rawAttr$spanAttrs$styleAttr>${escapeHtml(display)}$filterBtnHtml</td>""")
+          val noteText = sheet.cellNotes[addr.uppercase(Locale.US)]
+          val noteIndicatorHtml = if (!noteText.isNullOrBlank()) {
+            """<span class="cell-note-tri" title="${escapeAttr(noteText)}"></span>"""
+          } else ""
+
+          append("""<td class="$classes" contenteditable="false" data-r="$r" data-c="$c" data-a="$addr"$formulaAttr$rawAttr$spanAttrs$styleAttr>${escapeHtml(display)}$filterBtnHtml$noteIndicatorHtml</td>""")
         }
         append("""<td class="edge-pad"></td>""")
         append("</tr>")
@@ -429,6 +434,17 @@ object XlsxPcHtmlRenderer {
   .filter-btn.filter-active {
     background: #185C37;
     color: #FFFFFF;
+  }
+  .cell-note-tri {
+    position: absolute;
+    top: 0;
+    right: 0;
+    width: 0;
+    height: 0;
+    border-top: 7px solid #DC2626;
+    border-left: 7px solid transparent;
+    pointer-events: none;
+    z-index: 15;
   }
   $stickyCss
   .freeze-bottom { box-shadow: 0 2px 0 0 #185C37 !important; }

@@ -584,6 +584,13 @@ class EduOfficeViewModel(
     }
   }
 
+  fun deleteAllSampleDocuments() {
+    viewModelScope.launch {
+      repository.deleteAllSampleDocuments()
+      _snackbarMessages.emit("Đã xóa vĩnh viễn tất cả tệp mẫu")
+    }
+  }
+
   fun downloadForOffline(doc: OfficeDocument, activity: Activity) {
     viewModelScope.launch {
       val token = acquireDriveToken(activity = activity, forceRefresh = false, surfaceRecoveryUi = true)

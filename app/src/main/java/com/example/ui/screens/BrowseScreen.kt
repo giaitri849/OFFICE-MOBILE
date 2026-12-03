@@ -23,12 +23,15 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.CloudDone
 import androidx.compose.material.icons.rounded.CloudOff
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.FolderOpen
 import androidx.compose.material.icons.rounded.Login
 import androidx.compose.material.icons.rounded.PhoneAndroid
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Search
+import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.FilterChip
@@ -42,6 +45,7 @@ import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -81,11 +85,13 @@ fun BrowseScreen(
   onDownloadOffline: (OfficeDocument) -> Unit,
   onRenameDocument: (OfficeDocument) -> Unit,
   onDeleteDocument: (OfficeDocument) -> Unit,
+  onDeleteAllSamples: () -> Unit = {},
   onShareDocument: (OfficeDocument) -> Unit,
 ) {
   var selectedTab by remember(initialTab) { mutableIntStateOf(initialTab.coerceIn(0, 1)) }
   var selectedFilter by remember(initialFilter) { mutableStateOf(initialFilter) }
   var searchQuery by remember { mutableStateOf("") }
+  var samplePendingDelete by remember { mutableStateOf<OfficeDocument?>(null) }
 
   LaunchedEffect(selectedTab, uiState.preferences.accountInfo?.email) {
     if (selectedTab == 0 && uiState.preferences.accountInfo != null &&
@@ -273,11 +279,37 @@ fun BrowseScreen(
             onOpenDocument = onOpenDocument,
             onRenameDocument = onRenameDocument,
             onDeleteDocument = onDeleteDocument,
+            sampleDocs = uiState.sampleDocuments,
+            onDeleteSample = { samplePendingDelete = it },
             onShareDocument = onShareDocument,
           )
         }
       }
     }
+  }
+
+  samplePendingDelete?.let { sample ->
+    AlertDialog(
+      onDismissRequest = { samplePendingDelete = null },
+      title = { Text("Xóa tệp mẫu?") },
+      text = {
+        Text("Xóa vĩnh viễn tệp mẫu \"${sample.title}\"? Tệp này sẽ không tự động tạo lại khi mở lại ứng dụng.")
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            onDeleteDocument(sample)
+            samplePendingDelete = null
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+        ) {
+          Text("Xóa vĩnh viễn")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { samplePendingDelete = null }) { Text("Hủy") }
+      },
+    )
   }
 }
 
@@ -413,15 +445,21 @@ private fun DriveBrowseContent(
 @Composable
 private fun DeviceBrowseContent(
   deviceDocs: List<OfficeDocument>,
+  sampleDocs: List<OfficeDocument>,
   selectedFilter: DocumentType?,
   searchQuery: String,
   onPickLocalFile: () -> Unit,
   onOpenDocument: (OfficeDocument, Boolean) -> Unit,
   onRenameDocument: (OfficeDocument) -> Unit,
   onDeleteDocument: (OfficeDocument) -> Unit,
+  onDeleteSample: (OfficeDocument) -> Unit,
   onShareDocument: (OfficeDocument) -> Unit,
 ) {
   val filtered = deviceDocs.filter { doc ->
+    (selectedFilter == null || doc.type == selectedFilter) &&
+      (searchQuery.isBlank() || doc.title.contains(searchQuery, ignoreCase = true))
+  }
+  val filteredSamples = sampleDocs.filter { doc ->
     (selectedFilter == null || doc.type == selectedFilter) &&
       (searchQuery.isBlank() || doc.title.contains(searchQuery, ignoreCase = true))
   }
@@ -467,7 +505,7 @@ private fun DeviceBrowseContent(
       }
     }
 
-    if (filtered.isEmpty()) {
+    if (filtered.isEmpty() && filteredSamples.isEmpty()) {
       item(key = "empty_device") {
         Surface(
           modifier = Modifier.fillMaxWidth(),
@@ -501,6 +539,27 @@ private fun DeviceBrowseContent(
           onDelete = { onDeleteDocument(doc) },
           onShare = { onShareDocument(doc) },
         )
+      }
+
+      if (filteredSamples.isNotEmpty()) {
+        item(key = "browse_samples_header") {
+          Text(
+            text = "Tệp mẫu",
+            style = MaterialTheme.typography.titleSmall,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+            modifier = Modifier
+              .fillMaxWidth()
+              .padding(top = 6.dp),
+          )
+        }
+        items(filteredSamples, key = { "browse_sample_${it.id}" }) { sample ->
+          DocumentListRow(
+            document = sample,
+            onClick = { onOpenDocument(sample, true) },
+            onDelete = { onDeleteSample(sample) },
+            onShare = { onShareDocument(sample) },
+          )
+        }
       }
     }
   }

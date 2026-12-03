@@ -245,6 +245,7 @@ class MainActivity : ComponentActivity() {
                 },
                 onRenameDocument = { doc -> renameTarget = doc },
                 onDeleteDocument = { doc -> viewModel.deleteDocument(doc) },
+                onDeleteAllSamples = { viewModel.deleteAllSampleDocuments() },
                 onShareDocument = { doc -> shareDocument(doc) },
                 onDownloadOffline = { doc -> viewModel.downloadForOffline(doc, this@MainActivity) },
                 onOpenAccountDialog = { showAccountDialog = true },
@@ -283,6 +284,7 @@ class MainActivity : ComponentActivity() {
                 onDownloadOffline = { doc -> viewModel.downloadForOffline(doc, this@MainActivity) },
                 onRenameDocument = { doc -> renameTarget = doc },
                 onDeleteDocument = { doc -> viewModel.deleteDocument(doc) },
+                onDeleteAllSamples = { viewModel.deleteAllSampleDocuments() },
                 onShareDocument = { doc -> shareDocument(doc) },
               )
             }

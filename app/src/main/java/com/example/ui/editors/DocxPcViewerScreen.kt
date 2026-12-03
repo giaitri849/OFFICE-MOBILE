@@ -1,8 +1,17 @@
 package com.example.ui.editors
 
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
+import android.speech.tts.TextToSpeech
+import android.widget.Toast
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -19,43 +28,60 @@ import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
+import androidx.compose.material.icons.rounded.Analytics
+import androidx.compose.material.icons.rounded.Bookmark
+import androidx.compose.material.icons.rounded.BookmarkAdd
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.ContentCopy
+import androidx.compose.material.icons.rounded.Contrast
+import androidx.compose.material.icons.rounded.DeleteOutline
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FitScreen
+import androidx.compose.material.icons.rounded.FormatLineSpacing
 import androidx.compose.material.icons.rounded.KeyboardArrowDown
 import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Link
+import androidx.compose.material.icons.rounded.Print
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Share
 import androidx.compose.material.icons.rounded.Smartphone
+import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material.icons.rounded.SwapHoriz
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.ExperimentalMaterial3Api
+import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.ModalBottomSheet
+import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -63,6 +89,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
@@ -71,19 +98,18 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.DocumentSource
 import com.example.data.model.OfficeDocument
+import com.example.data.util.DocxBookmarkNote
 import com.example.data.util.DocxHeadingTocItem
 import com.example.data.util.DocxPcDocument
+import com.example.data.util.DocxReadingTheme
 import com.example.data.util.DocxTableBlock
 import com.example.ui.theme.DocBlue
+import org.json.JSONArray
+import org.json.JSONObject
+import java.util.Locale
 
-/**
- * Mobile-Reflow ("Khớp màn hình") Word (.docx) Viewer Screen:
- * - Automatic viewport text reflow with direct font-size zoom (80%..220%) & pinch-to-zoom.
- * - Full horizontal left/right swiping on data tables so multi-column tables are never clipped or squished.
- * - Collapsible keyword Search bar (yellow highlight + Prev/Next jump).
- * - Quick Table of Contents (TOC) bottom sheet extracted from Heading 1..3 styles.
- * - One-tap "Làm mới" for Google Docs / Word Drive files and Paste Link dialog trigger.
- */
+private const val DOCX_READER_PREFS = "edu_office_docx_reader_prefs"
+
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
 fun DocxPcViewerScreen(
@@ -96,13 +122,26 @@ fun DocxPcViewerScreen(
   onBack: () -> Unit,
   onShare: (OfficeDocument) -> Unit,
 ) {
-  val isDarkTheme = MaterialTheme.colorScheme.background.luminance() < 0.5f
-  val hasTables = remember(pcDocument) { pcDocument.blocks.any { it is DocxTableBlock } }
+  val context = LocalContext.current
+  val isSystemDark = MaterialTheme.colorScheme.background.luminance() < 0.5f
+  val docKey = remember(document?.id, pcDocument.title) {
+    document?.id ?: pcDocument.title
+  }
+  val prefs = remember(context) {
+    context.getSharedPreferences(DOCX_READER_PREFS, Context.MODE_PRIVATE)
+  }
+
+  var readingTheme by remember(docKey) {
+    mutableStateOf(if (isSystemDark) DocxReadingTheme.DARK else DocxReadingTheme.LIGHT)
+  }
+  var lineSpacingScale by remember(docKey) { mutableFloatStateOf(1.0f) }
 
   var zoomPercent by remember(pcDocument.title) { mutableIntStateOf(100) }
-  var zoomInSignal by remember { mutableIntStateOf(0) }
-  var zoomOutSignal by remember { mutableIntStateOf(0) }
-  var resetZoomSignal by remember { mutableIntStateOf(0) }
+  var isZooming by remember(pcDocument.title) { mutableStateOf(false) }
+  var printDocumentSignal by remember { mutableIntStateOf(0) }
+
+  // Remember & restore last scroll position per document
+  val savedScrollY = remember(docKey) { prefs.getInt("scroll_y_$docKey", 0) }
 
   // Search state
   var showSearchBar by remember { mutableStateOf(false) }
@@ -112,9 +151,57 @@ fun DocxPcViewerScreen(
   var searchNextSignal by remember { mutableIntStateOf(0) }
   var searchPrevSignal by remember { mutableIntStateOf(0) }
 
-  // Quick TOC bottom sheet
+  // Quick TOC & Theme/Line Spacing bottom sheet
   var showTocSheet by remember { mutableStateOf(false) }
+  var showThemeAndSpacingSheet by remember { mutableStateOf(false) }
   var jumpHeadingSignal by remember { mutableStateOf(0 to "") }
+
+  // Text-to-Speech (Vietnamese)
+  var ttsInstance by remember { mutableStateOf<TextToSpeech?>(null) }
+  var isTtsSpeaking by remember { mutableStateOf(false) }
+  var ttsSpeed by remember { mutableFloatStateOf(1.0f) }
+
+  DisposableEffect(context) {
+    var engine: TextToSpeech? = null
+    engine = TextToSpeech(context) { status ->
+      if (status == TextToSpeech.SUCCESS) {
+        val viResult = engine?.setLanguage(Locale("vi", "VN"))
+        if (viResult == TextToSpeech.LANG_MISSING_DATA || viResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+          engine?.setLanguage(Locale.getDefault())
+        }
+      }
+    }
+    ttsInstance = engine
+    onDispose {
+      runCatching {
+        engine?.stop()
+        engine?.shutdown()
+      }
+      ttsInstance = null
+    }
+  }
+
+  fun toggleTtsPlayback() {
+    val engine = ttsInstance ?: return
+    if (isTtsSpeaking) {
+      runCatching { engine.stop() }
+      isTtsSpeaking = false
+    } else {
+      val plainText = pcDocument.extractFullPlainText().trim()
+      if (plainText.isEmpty()) {
+        Toast.makeText(context, "Không có nội dung văn bản để đọc thành tiếng", Toast.LENGTH_SHORT).show()
+        return
+      }
+      engine.setSpeechRate(ttsSpeed)
+      // Speak in chunks of up to 3500 chars to respect Android TTS max utterance length
+      val chunks = plainText.chunked(3500)
+      chunks.forEachIndexed { idx, chunk ->
+        val queueMode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
+        engine.speak(chunk, queueMode, null, "docx_tts_$idx")
+      }
+      isTtsSpeaking = true
+    }
+  }
 
   val isDriveLinked = document != null && (
     document.source == DocumentSource.GOOGLE_DRIVE ||
@@ -149,7 +236,7 @@ fun DocxPcViewerScreen(
               overflow = TextOverflow.Ellipsis,
             )
             Text(
-              text = "Khớp màn hình • Cỡ chữ ${zoomPercent}%",
+              text = readingTheme.labelVi,
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               maxLines = 1,
@@ -234,7 +321,7 @@ fun DocxPcViewerScreen(
             )
           }
 
-          // Switch to Editor mode
+          // Switch to Editor mode (Pencil button)
           IconButton(
             onClick = onSwitchToEditor,
             modifier = Modifier
@@ -245,6 +332,24 @@ fun DocxPcViewerScreen(
               imageVector = Icons.Rounded.Edit,
               contentDescription = "Chỉnh sửa văn bản",
               tint = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+          }
+
+          // Theme & Line Spacing icon right next to Edit button
+          IconButton(
+            onClick = { showThemeAndSpacingSheet = true },
+            modifier = Modifier
+              .minimumInteractiveComponentSize()
+              .testTag("docx_pc_theme_btn"),
+          ) {
+            Icon(
+              imageVector = Icons.Rounded.Contrast,
+              contentDescription = "Nền và giãn dòng",
+              tint = if (readingTheme != DocxReadingTheme.LIGHT || lineSpacingScale != 1.0f) {
+                DocBlue
+              } else {
+                MaterialTheme.colorScheme.onSurfaceVariant
+              },
             )
           }
 
@@ -273,6 +378,83 @@ fun DocxPcViewerScreen(
         .fillMaxSize()
         .padding(innerPadding),
     ) {
+      // Compact Tools Strip: TTS, Print PDF, Copy Text
+      Surface(
+        color = MaterialTheme.colorScheme.surfaceContainerLow,
+        modifier = Modifier.fillMaxWidth(),
+      ) {
+        Row(
+          modifier = Modifier
+            .fillMaxWidth()
+            .horizontalScroll(rememberScrollState())
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+          horizontalArrangement = Arrangement.spacedBy(6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+
+          FilterChip(
+            selected = isTtsSpeaking,
+            onClick = { toggleTtsPlayback() },
+            label = {
+              Text(
+                if (isTtsSpeaking) "Dừng đọc (${ttsSpeed}x)" else "Đọc to (${ttsSpeed}x)",
+                style = MaterialTheme.typography.labelSmall,
+              )
+            },
+            leadingIcon = {
+              Icon(
+                imageVector = if (isTtsSpeaking) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
+                contentDescription = null,
+                modifier = Modifier.size(15.dp),
+              )
+            },
+            modifier = Modifier.testTag("docx_pc_tts_chip"),
+          )
+
+          if (isTtsSpeaking) {
+            FilterChip(
+              selected = false,
+              onClick = {
+                ttsSpeed = when (ttsSpeed) {
+                  0.8f -> 1.0f
+                  1.0f -> 1.25f
+                  1.25f -> 1.5f
+                  else -> 0.8f
+                }
+                ttsInstance?.setSpeechRate(ttsSpeed)
+              },
+              label = { Text("Tốc độ ${ttsSpeed}x", style = MaterialTheme.typography.labelSmall) },
+              modifier = Modifier.testTag("docx_pc_tts_speed_chip"),
+            )
+          }
+
+          FilterChip(
+            selected = false,
+            onClick = { printDocumentSignal += 1 },
+            label = { Text("In / Xuất PDF", style = MaterialTheme.typography.labelSmall) },
+            leadingIcon = {
+              Icon(Icons.Rounded.Print, contentDescription = null, modifier = Modifier.size(15.dp))
+            },
+            modifier = Modifier.testTag("docx_pc_print_pdf_chip"),
+          )
+
+          FilterChip(
+            selected = false,
+            onClick = {
+              val text = pcDocument.extractFullPlainText()
+              val clipboard = context.getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager
+              clipboard?.setPrimaryClip(ClipData.newPlainText(pcDocument.title, text))
+              Toast.makeText(context, "Đã sao chép văn bản vào bộ nhớ tạm", Toast.LENGTH_SHORT).show()
+            },
+            label = { Text("Sao chép văn bản", style = MaterialTheme.typography.labelSmall) },
+            leadingIcon = {
+              Icon(Icons.Rounded.ContentCopy, contentDescription = null, modifier = Modifier.size(15.dp))
+            },
+            modifier = Modifier.testTag("docx_pc_copy_text_chip"),
+          )
+        }
+      }
+
       // Collapsible In-Document Search Bar
       AnimatedVisibility(visible = showSearchBar) {
         Surface(
@@ -377,136 +559,119 @@ fun DocxPcViewerScreen(
 
       HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
-      // Main 100% Offline Word Reflow WebView Stage
-      DocxPcWebViewStage(
-        doc = pcDocument,
-        isDarkTheme = isDarkTheme,
-        zoomInSignal = zoomInSignal,
-        zoomOutSignal = zoomOutSignal,
-        resetZoomSignal = resetZoomSignal,
-        searchQuery = searchQuery,
-        searchNextSignal = searchNextSignal,
-        searchPrevSignal = searchPrevSignal,
-        jumpHeadingSignal = jumpHeadingSignal,
+      // Main 100% Offline Word Reflow WebView Stage with translucent pinch-zoom HUD
+      Box(
         modifier = Modifier
           .weight(1f)
           .fillMaxWidth(),
-        onZoomChanged = { pct ->
-          zoomPercent = pct
-        },
-        onSearchStatus = { cur, tot ->
-          searchCurrentMatch = cur
-          searchTotalMatches = tot
-        },
-      )
-
-      HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-      // Bottom Control Bar: Reflow / Table Swipe Hint + Font Size Zoom (- / 100% / +)
-      Surface(
-        color = MaterialTheme.colorScheme.surfaceContainer,
-        modifier = Modifier
-          .fillMaxWidth()
-          .navigationBarsPadding(),
       ) {
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 8.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.SpaceBetween,
+        DocxPcWebViewStage(
+          doc = pcDocument,
+          isDarkTheme = readingTheme == DocxReadingTheme.DARK,
+          readingTheme = readingTheme,
+          lineSpacingScale = lineSpacingScale,
+          initialScrollY = savedScrollY,
+          printDocumentSignal = printDocumentSignal,
+          zoomInSignal = 0,
+          zoomOutSignal = 0,
+          resetZoomSignal = 0,
+          searchQuery = searchQuery,
+          searchNextSignal = searchNextSignal,
+          searchPrevSignal = searchPrevSignal,
+          jumpHeadingSignal = jumpHeadingSignal,
+          modifier = Modifier.fillMaxSize(),
+          onZoomChanged = { pct ->
+            zoomPercent = pct
+          },
+          onZoomGestureActive = { active ->
+            isZooming = active
+          },
+          onSearchStatus = { cur, tot ->
+            searchCurrentMatch = cur
+            searchTotalMatches = tot
+          },
+          onScrollYChanged = { y ->
+            prefs.edit().putInt("scroll_y_$docKey", y).apply()
+          },
+        )
+
+        androidx.compose.animation.AnimatedVisibility(
+          visible = isZooming,
+          enter = fadeIn(animationSpec = tween(100)),
+          exit = fadeOut(animationSpec = tween(160)),
+          modifier = Modifier.align(Alignment.Center),
         ) {
           Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = DocBlue.copy(alpha = 0.10f),
-            border = BorderStroke(1.dp, DocBlue.copy(alpha = 0.24f)),
-            modifier = Modifier.weight(1f, fill = false),
+            shape = RoundedCornerShape(999.dp),
+            color = Color.Black.copy(alpha = 0.42f),
+            modifier = Modifier.testTag("docx_pc_zoom_hud"),
           ) {
-            Row(
-              modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-              verticalAlignment = Alignment.CenterVertically,
-              horizontalArrangement = Arrangement.spacedBy(6.dp),
-            ) {
-              Icon(
-                imageVector = if (hasTables) Icons.Rounded.SwapHoriz else Icons.Rounded.Smartphone,
-                contentDescription = null,
-                tint = DocBlue,
-                modifier = Modifier.size(16.dp),
-              )
-              Text(
-                text = if (hasTables) "Khớp màn hình • Vuốt ngang xem bảng" else "Khớp màn hình",
-                style = MaterialTheme.typography.labelSmall,
-                fontWeight = FontWeight.SemiBold,
-                color = DocBlue,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis,
-              )
-            }
-          }
-
-          Spacer(modifier = Modifier.width(8.dp))
-
-          // Zoom Controls (- / Khớp % / +)
-          Surface(
-            shape = RoundedCornerShape(12.dp),
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-          ) {
-            Row(verticalAlignment = Alignment.CenterVertically) {
-              IconButton(
-                onClick = { zoomOutSignal += 1 },
-                modifier = Modifier
-                  .size(40.dp)
-                  .testTag("docx_pc_zoom_out"),
-              ) {
-                Icon(
-                  Icons.Rounded.Remove,
-                  contentDescription = "Thu nhỏ",
-                  modifier = Modifier.size(18.dp),
-                )
-              }
-              Surface(
-                shape = RoundedCornerShape(8.dp),
-                color = DocBlue.copy(alpha = 0.12f),
-                modifier = Modifier
-                  .clip(RoundedCornerShape(8.dp))
-                  .clickable { resetZoomSignal += 1 }
-                  .testTag("docx_pc_zoom_reset"),
-              ) {
-                Row(
-                  modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                  horizontalArrangement = Arrangement.spacedBy(3.dp),
-                ) {
-                  Icon(
-                    Icons.Rounded.FitScreen,
-                    contentDescription = "Khớp màn hình",
-                    tint = DocBlue,
-                    modifier = Modifier.size(14.dp),
-                  )
-                  Text(
-                    text = "${zoomPercent}%",
-                    style = MaterialTheme.typography.labelSmall,
-                    fontWeight = FontWeight.Bold,
-                    color = DocBlue,
-                  )
-                }
-              }
-              IconButton(
-                onClick = { zoomInSignal += 1 },
-                modifier = Modifier
-                  .size(40.dp)
-                  .testTag("docx_pc_zoom_in"),
-              ) {
-                Icon(
-                  Icons.Rounded.Add,
-                  contentDescription = "Phóng to",
-                  modifier = Modifier.size(18.dp),
-                )
-              }
-            }
+            Text(
+              text = "${zoomPercent}%",
+              style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+              color = Color.White.copy(alpha = 0.92f),
+              modifier = Modifier.padding(horizontal = 20.dp, vertical = 10.dp),
+            )
           }
         }
+      }
+    }
+  }
+
+  // Reading Themes (Sáng / Giấy vàng Sepia / Ban đêm) & Line Spacing Sheet
+  if (showThemeAndSpacingSheet) {
+    ModalBottomSheet(onDismissRequest = { showThemeAndSpacingSheet = false }) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .navigationBarsPadding()
+          .padding(horizontal = 18.dp, vertical = 10.dp),
+        verticalArrangement = Arrangement.spacedBy(12.dp),
+      ) {
+        Text(
+          text = "Chế độ nền đọc & Giãn dòng",
+          style = MaterialTheme.typography.titleMedium.copy(fontWeight = FontWeight.Bold),
+        )
+        Text(
+          text = "Màu nền bảo vệ mắt",
+          style = MaterialTheme.typography.labelLarge,
+          color = MaterialTheme.colorScheme.primary,
+        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+        ) {
+          DocxReadingTheme.entries.forEach { themeOption ->
+            FilterChip(
+              selected = readingTheme == themeOption,
+              onClick = { readingTheme = themeOption },
+              label = { Text(themeOption.labelVi) },
+            )
+          }
+        }
+
+        HorizontalDivider()
+
+        Text(
+          text = "Độ giãn dòng (Line Spacing)",
+          style = MaterialTheme.typography.labelLarge,
+          color = MaterialTheme.colorScheme.primary,
+        )
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          horizontalArrangement = Arrangement.spacedBy(8.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(Icons.Rounded.FormatLineSpacing, contentDescription = null, tint = DocBlue)
+          listOf(0.85f to "1.15", 1.0f to "1.35", 1.15f to "1.5", 1.48f to "2.0").forEach { (scale, label) ->
+            FilterChip(
+              selected = kotlin.math.abs(lineSpacingScale - scale) < 0.05f,
+              onClick = { lineSpacingScale = scale },
+              label = { Text(label) },
+            )
+          }
+        }
+        Spacer(modifier = Modifier.height(12.dp))
       }
     }
   }

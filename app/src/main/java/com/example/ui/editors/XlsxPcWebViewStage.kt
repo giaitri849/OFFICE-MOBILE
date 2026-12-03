@@ -91,6 +91,7 @@ import kotlin.math.roundToInt
 
 private const val XLSX_LOCAL_PAGE_URL = "${XlsxPcHtmlRenderer.LOCAL_BASE_URL}sheet.html"
 
+@androidx.annotation.Keep
 private class XlsxJsBridge(
   private val onCellSelectedCb: (address: String, formula: String, displayText: String) -> Unit,
   private val onRangeSelectedCb: (XlsxRange) -> Unit,
@@ -1445,6 +1446,15 @@ private fun NativeExcelCellStrip(
             color = if (filterActive) Color.White else Color(0xFF334155),
           )
         }
+      }
+
+      if (sheet.cellNotes.containsKey(addr.uppercase(Locale.US)) && !isInlineEditing) {
+        Box(
+          modifier = Modifier
+            .align(Alignment.TopEnd)
+            .size(6.dp)
+            .background(Color(0xFFDC2626), RoundedCornerShape(bottomStart = 6.dp)),
+        )
       }
     }
 

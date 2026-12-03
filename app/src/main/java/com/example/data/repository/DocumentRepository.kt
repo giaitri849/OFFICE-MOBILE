@@ -76,9 +76,20 @@ class DocumentRepository(
   val appPreferences: Flow<AppPreferences> = prefsDataStore.preferences
 
   suspend fun initializeSamples() {
+    val deletedIds = SampleFilesInitializer.getDeletedSampleIds(context)
     val samples = SampleFilesInitializer.ensureSampleFiles(context)
-    dao.deleteOldSamplesNotIn(samples.map { it.id })
-    dao.insertIfAbsent(samples)
+    if (samples.isEmpty()) {
+      dao.deleteAllSamples()
+    } else {
+      dao.deleteOldSamplesNotIn(samples.map { it.id })
+      dao.insertIfAbsent(samples)
+    }
+    SampleFilesInitializer.ALL_SAMPLE_SPECS.forEach { spec ->
+      if (SampleFilesInitializer.isSampleDeletedInSet(deletedIds, spec.id, spec.fileName)) {
+        dao.deleteById(spec.id)
+        dao.deleteById("recent_${spec.id}")
+      }
+    }
   }
 
   suspend fun getDocumentById(id: String): OfficeDocument? =
@@ -861,10 +872,35 @@ class DocumentRepository(
   }
 
   suspend fun deleteDocument(doc: OfficeDocument) = withContext(Dispatchers.IO) {
-    if (!doc.isSample && !doc.localOfflinePath.isNullOrBlank()) {
-      runCatching { File(doc.localOfflinePath).delete() }
+    val isSampleDoc = doc.isSample ||
+      doc.source == DocumentSource.SAMPLE ||
+      doc.id.startsWith("sample_") ||
+      doc.id.startsWith("recent_sample_")
+    if (isSampleDoc) {
+      val baseId = SampleFilesInitializer.normalizeSampleId(doc.id)
+      val fileName = doc.localOfflinePath?.let { File(it).name }
+      SampleFilesInitializer.markSampleDeleted(
+        context = context,
+        sampleId = baseId,
+        fileName = fileName,
+      )
+      if (!doc.localOfflinePath.isNullOrBlank()) {
+        runCatching { File(doc.localOfflinePath).delete() }
+      }
+      dao.deleteById(doc.id)
+      dao.deleteById(baseId)
+      dao.deleteById("recent_$baseId")
+    } else {
+      if (!doc.localOfflinePath.isNullOrBlank()) {
+        runCatching { File(doc.localOfflinePath).delete() }
+      }
+      dao.deleteById(doc.id)
     }
-    dao.deleteById(doc.id)
+  }
+
+  suspend fun deleteAllSampleDocuments() = withContext(Dispatchers.IO) {
+    SampleFilesInitializer.markAllSamplesDeleted(context)
+    dao.deleteAllSamples()
   }
 
   suspend fun clearOfflineCache() = withContext(Dispatchers.IO) {

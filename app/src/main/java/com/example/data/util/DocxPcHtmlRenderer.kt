@@ -19,6 +19,8 @@ object DocxPcHtmlRenderer {
   fun renderDocumentHtml(
     doc: DocxPcDocument,
     isDarkTheme: Boolean = false,
+    readingTheme: DocxReadingTheme = if (isDarkTheme) DocxReadingTheme.DARK else DocxReadingTheme.LIGHT,
+    lineSpacingScale: Float = 1.0f,
   ): String {
     val headerHtml = if (doc.headers.isNotEmpty()) {
       """<header class="doc-header">${renderBlocks(doc.headers, isHeaderOrFooter = true)}</header>"""
@@ -28,11 +30,20 @@ object DocxPcHtmlRenderer {
       """<footer class="doc-footer">${renderBlocks(doc.footers, isHeaderOrFooter = true)}</footer>"""
     } else ""
 
-    val reflowBg = if (isDarkTheme) "#0F172A" else "#FFFFFF"
-    val reflowText = if (isDarkTheme) "#F1F5F9" else "#111827"
-    val subtleBorder = if (isDarkTheme) "#334155" else "#E2E8F0"
-    val scrollTrackBg = if (isDarkTheme) "#1E293B" else "#F1F5F9"
-    val scrollThumbBg = if (isDarkTheme) "#64748B" else "#94A3B8"
+    val reflowBg = readingTheme.bgHex
+    val reflowText = readingTheme.textHex
+    val subtleBorder = readingTheme.borderHex
+    val scrollTrackBg = when (readingTheme) {
+      DocxReadingTheme.DARK -> "#1E293B"
+      DocxReadingTheme.SEPIA -> "#EFE0B9"
+      DocxReadingTheme.LIGHT -> "#F1F5F9"
+    }
+    val scrollThumbBg = when (readingTheme) {
+      DocxReadingTheme.DARK -> "#64748B"
+      DocxReadingTheme.SEPIA -> "#B59B6D"
+      DocxReadingTheme.LIGHT -> "#94A3B8"
+    }
+    val lineMultCss = String.format(Locale.US, "%.2f", (1.35f * lineSpacingScale).coerceIn(1.15f, 2.2f))
 
     return """<!DOCTYPE html>
 <html lang="vi">
@@ -65,6 +76,7 @@ object DocxPcHtmlRenderer {
     padding: 16px 14px 44px 14px;
     background: $reflowBg;
     color: $reflowText;
+    line-height: $lineMultCss;
     overflow-wrap: break-word;
     word-break: break-word;
   }
@@ -236,9 +248,40 @@ object DocxPcHtmlRenderer {
     }
   };
 
+  window.scrollToSavedY = function(yPos) {
+    if (!scroller || yPos <= 0) return;
+    scroller.scrollTop = yPos;
+  };
+
+  window.setLineSpacing = function(mult) {
+    if (!paper) return;
+    paper.style.lineHeight = mult;
+    var paras = paper.querySelectorAll('.doc-p');
+    for (var i = 0; i < paras.length; i++) {
+      paras[i].style.lineHeight = mult;
+    }
+  };
+
+  var scrollTimer = null;
+  scroller.addEventListener('scroll', function() {
+    if (scrollTimer) clearTimeout(scrollTimer);
+    scrollTimer = setTimeout(function() {
+      if (window.AndroidBridge && window.AndroidBridge.onScrollYChanged) {
+        window.AndroidBridge.onScrollYChanged(Math.round(scroller.scrollTop || 0));
+      }
+    }, 180);
+  }, { passive: true });
+
   // Smooth two-finger pinch-to-zoom on text size while preserving 1-finger horizontal table swipe
   var pinchStartDist = 0;
   var pinchStartReflowPct = 100;
+  var isPinching = false;
+
+  function notifyZoomGesture(active) {
+    if (window.AndroidBridge && window.AndroidBridge.onZoomGestureState) {
+      window.AndroidBridge.onZoomGestureState(!!active);
+    }
+  }
 
   function touchDist(t1, t2) {
     var dx = t1.clientX - t2.clientX;
@@ -250,17 +293,34 @@ object DocxPcHtmlRenderer {
     if (e.touches.length === 2) {
       pinchStartDist = touchDist(e.touches[0], e.touches[1]);
       pinchStartReflowPct = reflowFontPct;
+      isPinching = true;
+      notifyZoomGesture(true);
     }
   }, { passive: true });
 
   scroller.addEventListener('touchmove', function(e) {
     if (e.touches.length === 2 && pinchStartDist > 12) {
       e.preventDefault();
+      if (!isPinching) {
+        isPinching = true;
+        notifyZoomGesture(true);
+      }
       var ratio = touchDist(e.touches[0], e.touches[1]) / pinchStartDist;
       reflowFontPct = Math.min(220, Math.max(80, Math.round(pinchStartReflowPct * ratio)));
       applyReflowLayout();
     }
   }, { passive: false });
+
+  function endPinchIfNeeded(e) {
+    if (isPinching && (!e.touches || e.touches.length < 2)) {
+      isPinching = false;
+      pinchStartDist = 0;
+      notifyZoomGesture(false);
+    }
+  }
+
+  scroller.addEventListener('touchend', endPinchIfNeeded, { passive: true });
+  scroller.addEventListener('touchcancel', endPinchIfNeeded, { passive: true });
 
   // Keyword search with yellow highlight & smooth jump
   var searchMarks = [];

@@ -236,6 +236,9 @@ fun XlsxRibbonToolbar(
   onSaveDirect: () -> Unit,
   onSaveAs: () -> Unit,
   onOpenExportPdf: () -> Unit,
+  hasActiveCellNote: Boolean = false,
+  onOpenConditionalFormatting: () -> Unit = {},
+  onOpenCellNote: () -> Unit = {},
   modifier: Modifier = Modifier,
 ) {
   var selectedTab by remember { mutableStateOf(XlsxRibbonTab.HOME) }
@@ -704,6 +707,19 @@ fun XlsxRibbonToolbar(
                   }
                 }
               }
+              RibbonSep()
+              RibbonChip(
+                icon = Icons.Rounded.AutoFixHigh,
+                label = "Định dạng ĐK",
+                onClick = onOpenConditionalFormatting,
+                testTag = "xlsx_ribbon_cond_format",
+              )
+              RibbonChip(
+                label = if (hasActiveCellNote) "Sửa ghi chú" else "Ghi chú ô",
+                selected = hasActiveCellNote,
+                onClick = onOpenCellNote,
+                testTag = "xlsx_ribbon_cell_note_home",
+              )
             }
 
             XlsxRibbonTab.INSERT -> {
@@ -724,7 +740,13 @@ fun XlsxRibbonToolbar(
               RibbonChip(icon = Icons.Rounded.Visibility, label = "Hiện cột", onClick = onUnhideAllCols, testTag = "xlsx_ribbon_unhide_col")
               RibbonChip(icon = Icons.Rounded.Straighten, label = "Cỡ R/C", onClick = onOpenResizeDialog, testTag = "xlsx_ribbon_resize")
               RibbonSep()
-              // Formula & Sheets
+              // Formula, Notes & Sheets
+              RibbonChip(
+                label = if (hasActiveCellNote) "Sửa ghi chú ô" else "Ghi chú ô",
+                selected = hasActiveCellNote,
+                onClick = onOpenCellNote,
+                testTag = "xlsx_ribbon_ins_note",
+              )
               RibbonChip(icon = Icons.Rounded.Functions, label = "Chèn hàm (fx)", onClick = onOpenFunctionPicker, testTag = "xlsx_ribbon_ins_fx")
               RibbonChip(icon = Icons.Rounded.Add, label = "Thêm Sheet", onClick = onAddSheet, testTag = "xlsx_ribbon_add_sheet")
               RibbonChip(icon = Icons.Rounded.TableChart, label = "Quản lý Sheet", onClick = onOpenSheetMenu, testTag = "xlsx_ribbon_manage_sheet")

@@ -12,6 +12,7 @@ import android.webkit.WebResourceRequest
 import android.webkit.WebResourceResponse
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import androidx.annotation.Keep
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -44,6 +45,7 @@ import java.io.RandomAccessFile
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicReference
 
+@Keep
 data class SlideshowPlaybackState(
   val slideIndex: Int = 0,
   val animStep: Int = 0,
@@ -52,11 +54,13 @@ data class SlideshowPlaybackState(
   val isAutoPlaying: Boolean = true,
 )
 
+@Keep
 private class PptxSlideshowJsBridge(
   private val onStateChangedCb: (SlideshowPlaybackState) -> Unit,
   private val onToggleHudCb: () -> Unit,
   private val onEndOfShowCb: () -> Unit,
   private val onExitRequestedCb: () -> Unit,
+  private val onPlayEmbeddedVideoCb: (fileName: String, loop: Boolean, mute: Boolean) -> Unit = { _, _, _ -> },
 ) {
   private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -92,6 +96,11 @@ private class PptxSlideshowJsBridge(
   fun onExitRequested() {
     mainHandler.post { onExitRequestedCb() }
   }
+
+  @JavascriptInterface
+  fun onPlayEmbeddedVideo(fileName: String, loop: Boolean, mute: Boolean) {
+    mainHandler.post { onPlayEmbeddedVideoCb(fileName, loop, mute) }
+  }
 }
 
 /**
@@ -116,12 +125,14 @@ fun PptxSlideshowWebViewStage(
   onToggleHud: () -> Unit,
   onEndOfShow: () -> Unit,
   onExitRequested: () -> Unit,
+  onPlayEmbeddedVideo: (fileName: String, loop: Boolean, mute: Boolean) -> Unit = { _, _, _ -> },
 ) {
   val context = LocalContext.current
   val latestOnStateChanged by rememberUpdatedState(onStateChanged)
   val latestOnToggleHud by rememberUpdatedState(onToggleHud)
   val latestOnEndOfShow by rememberUpdatedState(onEndOfShow)
   val latestOnExitRequested by rememberUpdatedState(onExitRequested)
+  val latestOnPlayEmbeddedVideo by rememberUpdatedState(onPlayEmbeddedVideo)
 
   var useNativeFallback by remember(deck.cacheDirPath) {
     mutableStateOf(WebViewSafety.shouldPreferNativeFallback())
@@ -139,6 +150,7 @@ fun PptxSlideshowWebViewStage(
       onStateChanged = latestOnStateChanged,
       onToggleHud = latestOnToggleHud,
       onEndOfShow = latestOnEndOfShow,
+      onPlayEmbeddedVideo = latestOnPlayEmbeddedVideo,
     )
     return
   }
@@ -235,6 +247,7 @@ fun PptxSlideshowWebViewStage(
               onToggleHudCb = { latestOnToggleHud() },
               onEndOfShowCb = { latestOnEndOfShow() },
               onExitRequestedCb = { latestOnExitRequested() },
+              onPlayEmbeddedVideoCb = { name, loop, mute -> latestOnPlayEmbeddedVideo(name, loop, mute) },
             ),
             "AndroidBridge",
           )
@@ -313,6 +326,7 @@ private fun PptxNativeComposeSlideshowFallback(
   onStateChanged: (SlideshowPlaybackState) -> Unit,
   onToggleHud: () -> Unit,
   onEndOfShow: () -> Unit,
+  onPlayEmbeddedVideo: (fileName: String, loop: Boolean, mute: Boolean) -> Unit = { _, _, _ -> },
 ) {
   if (deck.slides.isEmpty()) return
   val maxIdx = deck.slides.lastIndex
@@ -457,6 +471,7 @@ private fun PptxNativeComposeSlideshowFallback(
       onTapRight = { stepForward() },
       onTapCenter = { onToggleHud() },
       onZoomChanged = {},
+      onPlayEmbeddedVideo = onPlayEmbeddedVideo,
     )
   }
 }
@@ -565,7 +580,10 @@ private fun guessSlideshowMediaMime(fileName: String): String =
     "wav" -> "audio/wav"
     "m4a", "aac" -> "audio/mp4"
     "ogg" -> "audio/ogg"
-    "mp4" -> "video/mp4"
+    "mp4", "m4v" -> "video/mp4"
     "webm" -> "video/webm"
+    "mkv" -> "video/x-matroska"
+    "3gp" -> "video/3gpp"
+    "mov" -> "video/quicktime"
     else -> "application/octet-stream"
   }

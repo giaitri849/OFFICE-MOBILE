@@ -480,6 +480,294 @@ object XlsxFormulaEngine {
         val cal = parseDateArg(args.getOrNull(0).orEmpty(), visited, isDate1904, evalCell) ?: return "#VALUE!"
         cal.get(Calendar.YEAR).toString()
       }
+      "SUMPRODUCT" -> {
+        if (args.isEmpty()) return "#VALUE!"
+        val matrices = args.map { arg ->
+          val coords = expandRangeCoords(arg)
+          if (coords != null) {
+            coords.map { (r, c) -> parseNumberOrNull(evalCell(r, c, visited)) ?: 0.0 }
+          } else {
+            listOf(resolveNumericArg(arg, visited, isDate1904, evalCell) ?: 0.0)
+          }
+        }
+        val firstSize = matrices.first().size
+        if (matrices.any { it.size != firstSize }) return "#VALUE!"
+        var total = 0.0
+        for (i in 0 until firstSize) {
+          var prod = 1.0
+          for (m in matrices) {
+            prod *= m[i]
+          }
+          total += prod
+        }
+        formatDoubleClean(total)
+      }
+      "COUNTIFS" -> {
+        if (args.size < 2 || args.size % 2 != 0) return "#VALUE!"
+        val firstRange = parseRangeBounds(args[0]) ?: return "#VALUE!"
+        val rowSpan = firstRange.maxRow - firstRange.minRow
+        val colSpan = firstRange.maxCol - firstRange.minCol
+        val critPairs = mutableListOf<Pair<XlsxRange, String>>()
+        var p = 0
+        while (p + 1 < args.size) {
+          val cr = parseRangeBounds(args[p]) ?: return "#VALUE!"
+          if ((cr.maxRow - cr.minRow) != rowSpan || (cr.maxCol - cr.minCol) != colSpan) return "#VALUE!"
+          val cv = evaluate(args[p + 1], visited, isDate1904, evalCell)
+          critPairs.add(cr to cv)
+          p += 2
+        }
+        var count = 0
+        for (dr in 0..rowSpan) {
+          for (dc in 0..colSpan) {
+            val allMatch = critPairs.all { (cr, cv) ->
+              matchesCriteria(evalCell(cr.minRow + dr, cr.minCol + dc, visited), cv)
+            }
+            if (allMatch) count++
+          }
+        }
+        count.toString()
+      }
+      "AVERAGEIFS" -> {
+        if (args.size < 3 || args.size % 2 == 0) return "#VALUE!"
+        val avgRange = parseRangeBounds(args[0]) ?: return "#VALUE!"
+        val rowSpan = avgRange.maxRow - avgRange.minRow
+        val colSpan = avgRange.maxCol - avgRange.minCol
+        val critPairs = mutableListOf<Pair<XlsxRange, String>>()
+        var p = 1
+        while (p + 1 < args.size) {
+          val cr = parseRangeBounds(args[p]) ?: return "#VALUE!"
+          if ((cr.maxRow - cr.minRow) != rowSpan || (cr.maxCol - cr.minCol) != colSpan) return "#VALUE!"
+          val cv = evaluate(args[p + 1], visited, isDate1904, evalCell)
+          critPairs.add(cr to cv)
+          p += 2
+        }
+        var sum = 0.0
+        var count = 0
+        for (dr in 0..rowSpan) {
+          for (dc in 0..colSpan) {
+            val allMatch = critPairs.all { (cr, cv) ->
+              matchesCriteria(evalCell(cr.minRow + dr, cr.minCol + dc, visited), cv)
+            }
+            if (allMatch) {
+              parseNumberOrNull(evalCell(avgRange.minRow + dr, avgRange.minCol + dc, visited))?.let {
+                sum += it
+                count++
+              }
+            }
+          }
+        }
+        if (count == 0) "#DIV/0!" else formatDoubleClean(sum / count)
+      }
+      "MAXIFS", "MINIFS" -> {
+        if (args.size < 3 || args.size % 2 == 0) return "#VALUE!"
+        val targetRange = parseRangeBounds(args[0]) ?: return "#VALUE!"
+        val rowSpan = targetRange.maxRow - targetRange.minRow
+        val colSpan = targetRange.maxCol - targetRange.minCol
+        val critPairs = mutableListOf<Pair<XlsxRange, String>>()
+        var p = 1
+        while (p + 1 < args.size) {
+          val cr = parseRangeBounds(args[p]) ?: return "#VALUE!"
+          if ((cr.maxRow - cr.minRow) != rowSpan || (cr.maxCol - cr.minCol) != colSpan) return "#VALUE!"
+          val cv = evaluate(args[p + 1], visited, isDate1904, evalCell)
+          critPairs.add(cr to cv)
+          p += 2
+        }
+        val matchedNums = mutableListOf<Double>()
+        for (dr in 0..rowSpan) {
+          for (dc in 0..colSpan) {
+            val allMatch = critPairs.all { (cr, cv) ->
+              matchesCriteria(evalCell(cr.minRow + dr, cr.minCol + dc, visited), cv)
+            }
+            if (allMatch) {
+              parseNumberOrNull(evalCell(targetRange.minRow + dr, targetRange.minCol + dc, visited))?.let {
+                matchedNums.add(it)
+              }
+            }
+          }
+        }
+        if (matchedNums.isEmpty()) "0"
+        else formatDoubleClean(if (name == "MAXIFS") matchedNums.maxOrNull()!! else matchedNums.minOrNull()!!)
+      }
+      "XLOOKUP" -> {
+        if (args.size < 3) return "#VALUE!"
+        val lookupVal = evaluate(args[0], visited, isDate1904, evalCell)
+        val lookupCoords = expandRangeCoords(args[1]) ?: parseRangeBounds(args[1])?.let { listOf(it.minRow to it.minCol) } ?: return "#VALUE!"
+        val returnCoords = expandRangeCoords(args[2]) ?: parseRangeBounds(args[2])?.let { listOf(it.minRow to it.minCol) } ?: return "#VALUE!"
+        if (lookupCoords.isEmpty() || returnCoords.isEmpty()) return "#N/A"
+        val ifNotFound = if (args.size >= 4 && args[3].isNotBlank()) evaluate(args[3], visited, isDate1904, evalCell) else "#N/A"
+        val matchMode = (args.getOrNull(4)?.takeIf { it.isNotBlank() }?.let { resolveNumericArg(it, visited, isDate1904, evalCell) } ?: 0.0).toInt()
+        val searchMode = (args.getOrNull(5)?.takeIf { it.isNotBlank() }?.let { resolveNumericArg(it, visited, isDate1904, evalCell) } ?: 1.0).toInt()
+        val indices = if (searchMode < 0) lookupCoords.indices.reversed() else lookupCoords.indices
+        val lookupNum = parseNumberOrNull(lookupVal)
+
+        var matchedIdx = -1
+        for (idx in indices) {
+          val (r, c) = lookupCoords[idx]
+          val cand = evalCell(r, c, visited)
+          val exact = if (matchMode == 2) wildcardEquals(cand, lookupVal) else valuesEqual(cand, lookupVal)
+          if (exact) {
+            matchedIdx = idx
+            break
+          }
+        }
+        if (matchedIdx < 0 && (matchMode == -1 || matchMode == 1)) {
+          var bestDiff = Double.POSITIVE_INFINITY
+          for (idx in indices) {
+            val (r, c) = lookupCoords[idx]
+            val cand = evalCell(r, c, visited)
+            val candNum = parseNumberOrNull(cand)
+            if (lookupNum != null && candNum != null) {
+              if (matchMode == -1 && candNum <= lookupNum) {
+                val diff = lookupNum - candNum
+                if (diff < bestDiff) {
+                  bestDiff = diff
+                  matchedIdx = idx
+                }
+              } else if (matchMode == 1 && candNum >= lookupNum) {
+                val diff = candNum - lookupNum
+                if (diff < bestDiff) {
+                  bestDiff = diff
+                  matchedIdx = idx
+                }
+              }
+            }
+          }
+        }
+        if (matchedIdx in returnCoords.indices) {
+          val (rr, rc) = returnCoords[matchedIdx]
+          evalCell(rr, rc, visited)
+        } else {
+          ifNotFound
+        }
+      }
+      "SUBSTITUTE" -> {
+        if (args.size < 3) return "#VALUE!"
+        val text = evaluate(args[0], visited, isDate1904, evalCell)
+        val oldText = evaluate(args[1], visited, isDate1904, evalCell)
+        val newText = evaluate(args[2], visited, isDate1904, evalCell)
+        if (oldText.isEmpty()) return text
+        if (args.size >= 4 && args[3].isNotBlank()) {
+          val instanceNum = (resolveNumericArg(args[3], visited, isDate1904, evalCell) ?: return "#VALUE!").toInt()
+          if (instanceNum < 1) return "#VALUE!"
+          var found = 0
+          var searchFrom = 0
+          while (searchFrom <= text.length) {
+            val idx = text.indexOf(oldText, searchFrom)
+            if (idx < 0) break
+            found++
+            if (found == instanceNum) {
+              return text.substring(0, idx) + newText + text.substring(idx + oldText.length)
+            }
+            searchFrom = idx + oldText.length
+          }
+          text
+        } else {
+          text.replace(oldText, newText)
+        }
+      }
+      "FIND" -> {
+        if (args.size < 2) return "#VALUE!"
+        val findText = evaluate(args[0], visited, isDate1904, evalCell)
+        val withinText = evaluate(args[1], visited, isDate1904, evalCell)
+        val startNum = (args.getOrNull(2)?.takeIf { it.isNotBlank() }?.let { resolveNumericArg(it, visited, isDate1904, evalCell) } ?: 1.0).toInt()
+        if (startNum < 1 || startNum > withinText.length + 1) return "#VALUE!"
+        if (findText.isEmpty()) return startNum.toString()
+        val idx = withinText.indexOf(findText, startNum - 1, ignoreCase = false)
+        if (idx < 0) "#VALUE!" else (idx + 1).toString()
+      }
+      "SEARCH" -> {
+        if (args.size < 2) return "#VALUE!"
+        val findText = evaluate(args[0], visited, isDate1904, evalCell)
+        val withinText = evaluate(args[1], visited, isDate1904, evalCell)
+        val startNum = (args.getOrNull(2)?.takeIf { it.isNotBlank() }?.let { resolveNumericArg(it, visited, isDate1904, evalCell) } ?: 1.0).toInt()
+        if (startNum < 1 || startNum > withinText.length + 1) return "#VALUE!"
+        if (findText.isEmpty()) return startNum.toString()
+        val sub = withinText.substring((startNum - 1).coerceAtMost(withinText.length))
+        val idx = if (findText.contains('*') || findText.contains('?')) {
+          val pat = buildString {
+            for (ch in findText) {
+              when (ch) {
+                '*' -> append(".*")
+                '?' -> append('.')
+                else -> append(Regex.escape(ch.toString()))
+              }
+            }
+          }
+          Regex(pat, RegexOption.IGNORE_CASE).find(sub)?.range?.first ?: -1
+        } else {
+          sub.indexOf(findText, ignoreCase = true)
+        }
+        if (idx < 0) "#VALUE!" else (startNum + idx).toString()
+      }
+      "DATEDIF" -> {
+        if (args.size < 3) return "#VALUE!"
+        val startCal = parseDateArg(args[0], visited, isDate1904, evalCell) ?: return "#VALUE!"
+        val endCal = parseDateArg(args[1], visited, isDate1904, evalCell) ?: return "#VALUE!"
+        val unit = evaluate(args[2], visited, isDate1904, evalCell).trim().uppercase(Locale.US)
+        if (startCal.timeInMillis > endCal.timeInMillis) return "#NUM!"
+        val y1 = startCal.get(Calendar.YEAR)
+        val m1 = startCal.get(Calendar.MONTH) + 1
+        val d1 = startCal.get(Calendar.DAY_OF_MONTH)
+        val y2 = endCal.get(Calendar.YEAR)
+        val m2 = endCal.get(Calendar.MONTH) + 1
+        val d2 = endCal.get(Calendar.DAY_OF_MONTH)
+        val totalDays = ((endCal.timeInMillis - startCal.timeInMillis) / 86_400_000L).toInt()
+        var years = y2 - y1
+        if (m2 < m1 || (m2 == m1 && d2 < d1)) years--
+        var totalMonths = (y2 - y1) * 12 + (m2 - m1)
+        if (d2 < d1) totalMonths--
+        when (unit) {
+          "Y" -> years.coerceAtLeast(0).toString()
+          "M" -> totalMonths.coerceAtLeast(0).toString()
+          "D" -> totalDays.coerceAtLeast(0).toString()
+          "YM" -> ((totalMonths.coerceAtLeast(0)) % 12).toString()
+          "MD" -> {
+            val md = if (d2 >= d1) d2 - d1 else {
+              val prevMonthCal = (endCal.clone() as Calendar).apply { add(Calendar.MONTH, -1) }
+              val maxDaysPrev = prevMonthCal.getActualMaximum(Calendar.DAY_OF_MONTH)
+              (maxDaysPrev - d1) + d2
+            }
+            md.coerceAtLeast(0).toString()
+          }
+          "YD" -> {
+            val anniv = (startCal.clone() as Calendar).apply { set(Calendar.YEAR, y1 + years.coerceAtLeast(0)) }
+            val yd = ((endCal.timeInMillis - anniv.timeInMillis) / 86_400_000L).toInt()
+            yd.coerceAtLeast(0).toString()
+          }
+          else -> "#VALUE!"
+        }
+      }
+      "WEEKDAY" -> {
+        if (args.isEmpty()) return "#VALUE!"
+        val cal = parseDateArg(args[0], visited, isDate1904, evalCell) ?: return "#VALUE!"
+        val returnType = (args.getOrNull(1)?.takeIf { it.isNotBlank() }?.let { resolveNumericArg(it, visited, isDate1904, evalCell) } ?: 1.0).toInt()
+        // Calendar.SUNDAY = 1 .. Calendar.SATURDAY = 7
+        val dow = cal.get(Calendar.DAY_OF_WEEK)
+        val res = when (returnType) {
+          1 -> dow // Sun=1..Sat=7
+          2 -> if (dow == Calendar.SUNDAY) 7 else dow - 1 // Mon=1..Sun=7
+          3 -> if (dow == Calendar.SUNDAY) 6 else dow - 2 // Mon=0..Sun=6
+          else -> return "#NUM!"
+        }
+        res.toString()
+      }
+      "EOMONTH" -> {
+        if (args.size < 2) return "#VALUE!"
+        val startCal = parseDateArg(args[0], visited, isDate1904, evalCell) ?: return "#VALUE!"
+        val months = (resolveNumericArg(args[1], visited, isDate1904, evalCell) ?: return "#VALUE!").toInt()
+        val target = (startCal.clone() as Calendar).apply {
+          set(Calendar.DAY_OF_MONTH, 1)
+          add(Calendar.MONTH, months)
+          set(Calendar.DAY_OF_MONTH, getActualMaximum(Calendar.DAY_OF_MONTH))
+        }
+        val serial = dateToExcelSerial(
+          target.get(Calendar.YEAR),
+          target.get(Calendar.MONTH) + 1,
+          target.get(Calendar.DAY_OF_MONTH),
+          isDate1904,
+        )
+        XlsxNumberFormatter.formatExcelSerialDateTime(BigDecimal(serial), "dd/MM/yyyy", isDate1904)
+      }
 
       else -> "#NAME?"
     }

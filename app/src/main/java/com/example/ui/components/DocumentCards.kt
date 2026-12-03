@@ -366,9 +366,14 @@ private fun DocumentOverflowMenu(
         onShare()
       },
     )
-    if (onDelete != null && !document.isSample) {
+    if (onDelete != null) {
       DropdownMenuItem(
-        text = { Text("Xóa", color = MaterialTheme.colorScheme.error) },
+        text = {
+          Text(
+            text = if (document.isSample) "Xóa tệp mẫu" else "Xóa",
+            color = MaterialTheme.colorScheme.error,
+          )
+        },
         leadingIcon = {
           Icon(
             Icons.Rounded.DeleteOutline,

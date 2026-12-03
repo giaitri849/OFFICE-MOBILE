@@ -33,6 +33,9 @@ import androidx.compose.material.icons.rounded.Menu
 import androidx.compose.material.icons.rounded.Settings
 import androidx.compose.material.icons.rounded.Sync
 import androidx.compose.material.icons.rounded.SystemUpdate
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.DrawerValue
 import androidx.compose.material3.ExperimentalMaterial3Api
 import androidx.compose.material3.ExtendedFloatingActionButton
@@ -47,6 +50,7 @@ import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.minimumInteractiveComponentSize
@@ -91,6 +95,7 @@ fun HomeScreen(
   onOpenDocument: (OfficeDocument, Boolean) -> Unit,
   onRenameDocument: (OfficeDocument) -> Unit,
   onDeleteDocument: (OfficeDocument) -> Unit,
+  onDeleteAllSamples: () -> Unit = {},
   onShareDocument: (OfficeDocument) -> Unit,
   onDownloadOffline: (OfficeDocument) -> Unit,
   onOpenAccountDialog: () -> Unit,
@@ -106,6 +111,7 @@ fun HomeScreen(
   val drawerState = rememberDrawerState(initialValue = DrawerValue.Closed)
   val scope = rememberCoroutineScope()
   var quickCategorySheet by remember { mutableStateOf<DocumentType?>(null) }
+  var samplePendingDelete by remember { mutableStateOf<OfficeDocument?>(null) }
 
   ModalNavigationDrawer(
     drawerState = drawerState,
@@ -469,7 +475,7 @@ fun HomeScreen(
           item(key = "recent_header") {
             SectionHeader(
               title = stringResource(R.string.section_recent),
-              count = uiState.recentDocuments.size,
+              count = null,
               modifier = Modifier.padding(top = 6.dp),
             )
           }
@@ -559,41 +565,45 @@ fun HomeScreen(
             }
           }
 
-          // Sample files section header
-          item(key = "sample_header") {
-            SectionHeader(
-              title = stringResource(R.string.section_samples),
-              count = uiState.sampleDocuments.size,
-              modifier = Modifier.padding(top = 8.dp),
-            )
-          }
-
-          if (uiState.preferences.viewMode == ViewMode.LIST) {
-            items(uiState.sampleDocuments, key = { it.id }) { sample ->
-              DocumentListRow(
-                document = sample,
-                onClick = { onOpenDocument(sample, true) },
-                onShare = { onShareDocument(sample) },
+          // Sample files section header (hidden once all sample files are deleted)
+          if (uiState.sampleDocuments.isNotEmpty()) {
+            item(key = "sample_header") {
+              SectionHeader(
+                title = stringResource(R.string.section_samples),
+                count = null,
+                modifier = Modifier.padding(top = 8.dp),
               )
             }
-          } else {
-            val sampleRows = uiState.sampleDocuments.chunked(2)
-            items(sampleRows, key = { pair -> pair.joinToString("_") { it.id } }) { pair ->
-              Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(10.dp),
-              ) {
-                pair.forEach { sample ->
-                  Box(modifier = Modifier.weight(1f)) {
-                    DocumentGridCard(
-                      document = sample,
-                      onClick = { onOpenDocument(sample, true) },
-                      onShare = { onShareDocument(sample) },
-                    )
+
+            if (uiState.preferences.viewMode == ViewMode.LIST) {
+              items(uiState.sampleDocuments, key = { it.id }) { sample ->
+                DocumentListRow(
+                  document = sample,
+                  onClick = { onOpenDocument(sample, true) },
+                  onDelete = { samplePendingDelete = sample },
+                  onShare = { onShareDocument(sample) },
+                )
+              }
+            } else {
+              val sampleRows = uiState.sampleDocuments.chunked(2)
+              items(sampleRows, key = { pair -> pair.joinToString("_") { it.id } }) { pair ->
+                Row(
+                  modifier = Modifier.fillMaxWidth(),
+                  horizontalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                  pair.forEach { sample ->
+                    Box(modifier = Modifier.weight(1f)) {
+                      DocumentGridCard(
+                        document = sample,
+                        onClick = { onOpenDocument(sample, true) },
+                        onDelete = { samplePendingDelete = sample },
+                        onShare = { onShareDocument(sample) },
+                      )
+                    }
                   }
-                }
-                if (pair.size == 1) {
-                  Spacer(modifier = Modifier.weight(1f))
+                  if (pair.size == 1) {
+                    Spacer(modifier = Modifier.weight(1f))
+                  }
                 }
               }
             }
@@ -601,6 +611,33 @@ fun HomeScreen(
         }
       }
     }
+  }
+
+  samplePendingDelete?.let { sample ->
+    AlertDialog(
+      onDismissRequest = { samplePendingDelete = null },
+      title = { Text("Xóa tệp mẫu?") },
+      text = {
+        Text("Xóa vĩnh viễn tệp mẫu \"${sample.title}\"? Tệp này sẽ không tự động tạo lại khi bạn mở lại ứng dụng.")
+      },
+      confirmButton = {
+        Button(
+          onClick = {
+            onDeleteDocument(sample)
+            samplePendingDelete = null
+          },
+          colors = ButtonDefaults.buttonColors(containerColor = MaterialTheme.colorScheme.error),
+          modifier = Modifier.testTag("confirm_delete_sample_button"),
+        ) {
+          Text("Xóa vĩnh viễn")
+        }
+      },
+      dismissButton = {
+        TextButton(onClick = { samplePendingDelete = null }) {
+          Text("Hủy")
+        }
+      },
+    )
   }
 
   quickCategorySheet?.let { selectedType ->
@@ -650,7 +687,7 @@ fun HomeScreen(
 @Composable
 private fun SectionHeader(
   title: String,
-  count: Int,
+  count: Int? = null,
   modifier: Modifier = Modifier,
 ) {
   Row(
@@ -663,16 +700,18 @@ private fun SectionHeader(
       style = MaterialTheme.typography.titleMedium,
       color = MaterialTheme.colorScheme.onBackground,
     )
-    Surface(
-      shape = RoundedCornerShape(999.dp),
-      color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
-    ) {
-      Text(
-        text = count.toString(),
-        style = MaterialTheme.typography.labelMedium,
-        color = MaterialTheme.colorScheme.onPrimaryContainer,
-        modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
-      )
+    if (count != null) {
+      Surface(
+        shape = RoundedCornerShape(999.dp),
+        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f),
+      ) {
+        Text(
+          text = count.toString(),
+          style = MaterialTheme.typography.labelMedium,
+          color = MaterialTheme.colorScheme.onPrimaryContainer,
+          modifier = Modifier.padding(horizontal = 10.dp, vertical = 3.dp),
+        )
+      }
     }
   }
 }

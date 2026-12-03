@@ -23,11 +23,12 @@ import kotlin.math.roundToInt
 object PptxLayoutParser {
   private const val MAX_XML_ENTRY_BYTES = 4 * 1024 * 1024
   private const val MAX_MEDIA_BYTES = 18 * 1024 * 1024
-  private const val MAX_AV_MEDIA_BYTES = 32 * 1024 * 1024
+  private const val MAX_AV_MEDIA_BYTES = 128 * 1024 * 1024
   private const val MAX_IMAGE_DIMENSION = 1920
   private const val CACHE_DIR_PREFIX = "pptx_render_"
   private val IMAGE_EXTS = setOf("png", "jpg", "jpeg", "webp", "gif", "bmp", "svg")
-  private val AV_EXTS = setOf("mp3", "wav", "m4a", "mp4", "ogg", "webm", "aac")
+  private val VIDEO_EXTS = setOf("mp4", "m4v", "webm", "mkv", "3gp", "mov")
+  private val AV_EXTS = setOf("mp3", "wav", "m4a", "mp4", "m4v", "mkv", "3gp", "mov", "ogg", "webm", "aac")
 
   private data class Xfrm(
     val x: Long = 0L,
@@ -1209,6 +1210,9 @@ object PptxLayoutParser {
     var mediaName: String? = null
     var mediaKind: String? = null
     var mediaSourceFileName: String? = null
+    var mediaAutoPlay = false
+    var mediaLoop = false
+    var mediaMute = false
     var cropL = 0f
     var cropT = 0f
     var cropR = 0f
@@ -1257,9 +1261,18 @@ object PptxLayoutParser {
                 mediaSourceFileName = resolved
                 if (mediaKind == null) {
                   val ext = resolved.substringAfterLast('.', "").lowercase()
-                  mediaKind = if (ext in setOf("mp4", "webm")) "video" else "audio"
+                  mediaKind = if (ext in VIDEO_EXTS) "video" else "audio"
                 }
               }
+            }
+            if (attrValue(parser, "loop") == "1" || attrValue(parser, "loop") == "true") {
+              mediaLoop = true
+            }
+            if (attrValue(parser, "mute") == "1" || attrValue(parser, "mute") == "true") {
+              mediaMute = true
+            }
+            if (attrValue(parser, "autoPlay") == "1" || attrValue(parser, "autoPlay") == "true") {
+              mediaAutoPlay = true
             }
           }
           "blip" -> {
@@ -1316,6 +1329,9 @@ object PptxLayoutParser {
       strokeWidthPt = strokeWidthPt,
       mediaKind = mediaKind,
       mediaSourceFileName = mediaSourceFileName,
+      autoPlay = mediaAutoPlay,
+      loop = mediaLoop,
+      mute = mediaMute,
     )
   }
 
