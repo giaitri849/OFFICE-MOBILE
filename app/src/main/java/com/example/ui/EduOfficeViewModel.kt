@@ -548,6 +548,42 @@ class EduOfficeViewModel(
     }
   }
 
+  fun savePptxDeckDocument(
+    doc: OfficeDocument,
+    deck: com.example.data.util.PptxDeckDocument,
+    renameToTitle: String? = null,
+    onSaved: ((OfficeDocument) -> Unit)? = null,
+  ) {
+    viewModelScope.launch {
+      runCatching { repository.savePptxDeckDocument(doc, deck, renameToTitle) }
+        .onSuccess { updated ->
+          onSaved?.invoke(updated)
+          val extra = if (!renameToTitle.isNullOrBlank()) " vào Documents/EduOffice" else ""
+          _snackbarMessages.emit("Đã lưu \"${updated.title}\"$extra")
+        }
+        .onFailure { _snackbarMessages.emit("Lỗi khi lưu PowerPoint: ${it.localizedMessage ?: "Lỗi"}") }
+    }
+  }
+
+  fun savePptxDeckToUri(uri: android.net.Uri, deck: com.example.data.util.PptxDeckDocument) {
+    viewModelScope.launch {
+      runCatching { repository.savePptxDeckToUri(uri, deck) }
+        .onSuccess { _snackbarMessages.emit("Đã lưu thành tệp PowerPoint mới (.pptx)") }
+        .onFailure { _snackbarMessages.emit("Lưu thành thất bại: ${it.localizedMessage ?: "Lỗi"}") }
+    }
+  }
+
+  fun exportPptxDeckToPdf(doc: OfficeDocument, deck: com.example.data.util.PptxDeckDocument) {
+    viewModelScope.launch {
+      runCatching { repository.exportPptxDeckToPdf(doc, deck) }
+        .onSuccess { pdfDoc ->
+          _snackbarMessages.emit("Đã xuất PDF ngang: ${pdfDoc.title}")
+          _navigationEvents.emit(NavigationEvent.OpenLocalViewer(pdfDoc.id))
+        }
+        .onFailure { _snackbarMessages.emit("Xuất PDF thất bại: ${it.localizedMessage ?: "Lỗi"}") }
+    }
+  }
+
   fun exportWordToPdf(doc: OfficeDocument, paragraphs: List<WordParagraph>) {
     viewModelScope.launch {
       runCatching { repository.exportWordToPdf(doc, paragraphs) }
@@ -1334,6 +1370,12 @@ class EduOfficeViewModel(
 
   private fun proceedToInstallApk(apkFile: File) {
     if (appUpdateRepository.canInstallUnknownApps()) {
+      updateState.value.availableUpdate?.let { info ->
+        appUpdateRepository.saveLastInstalledRelease(
+          releaseId = info.releaseId,
+          tagName = info.rawTagName.ifBlank { info.versionName },
+        )
+      }
       updateState.value = updateState.value.copy(needsInstallPermission = false)
       viewModelScope.launch {
         _navigationEvents.emit(

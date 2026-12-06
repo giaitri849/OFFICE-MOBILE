@@ -80,7 +80,7 @@ class PdfHighDpiSession(private val file: File) {
     targetWidthPx: Int,
     theme: PdfReadingTheme = PdfReadingTheme.LIGHT,
   ): Bitmap? = withContext(Dispatchers.IO) {
-    val safeW = targetWidthPx.coerceIn(720, 3400)
+    val safeW = targetWidthPx.coerceIn(720, 4096)
     val key = cacheKey(pageIndex, safeW, theme)
     PdfBitmapMemoryCache.get(key)?.let { return@withContext it }
 
@@ -99,10 +99,10 @@ class PdfHighDpiSession(private val file: File) {
         if (pageIndex !in 0 until activeRenderer.pageCount) return@withLock null
         activeRenderer.openPage(pageIndex).use { page ->
           val aspect = page.height.toFloat() / page.width.toFloat().coerceAtLeast(1f)
-          // Cap total pixel count to ~10MP to prevent OOM on extreme aspect ratios
-          val maxAllowedW = kotlin.math.sqrt(10_000_000f / aspect.coerceAtLeast(0.25f)).roundToInt()
-          val finalW = minOf(safeW, maxAllowedW).coerceIn(480, 3400)
-          val finalH = (finalW * aspect).roundToInt().coerceIn(200, 4800)
+          // Cap total pixel count to ~10.5MP to prevent OOM on extreme aspect ratios
+          val maxAllowedW = kotlin.math.sqrt(10_500_000f / aspect.coerceAtLeast(0.25f)).roundToInt()
+          val finalW = minOf(safeW, maxAllowedW).coerceIn(480, 4096)
+          val finalH = (finalW * aspect).roundToInt().coerceIn(200, 5600)
           val bitmap = Bitmap.createBitmap(finalW, finalH, Bitmap.Config.ARGB_8888)
           bitmap.eraseColor(android.graphics.Color.WHITE)
           page.render(bitmap, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)

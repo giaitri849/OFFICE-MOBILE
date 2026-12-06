@@ -30,6 +30,18 @@ object PptxHtmlRenderer {
           }
         }
       }
+      if (slide.headerText.isNotBlank()) {
+        append(
+          """<div class="el-box" style="left:36px;top:10px;right:36px;height:24px;font-size:13px;color:rgba(100,116,139,0.9);text-align:right;pointer-events:none;">${escapeHtml(slide.headerText)}</div>"""
+        )
+      }
+      if (slide.footerText.isNotBlank() || slide.showSlideNumber) {
+        val footerLeft = if (slide.footerText.isNotBlank()) escapeHtml(slide.footerText) else ""
+        val numRight = if (slide.showSlideNumber) slide.slideNumber.toString() else ""
+        append(
+          """<div class="el-box" style="left:36px;bottom:10px;right:36px;height:24px;display:flex;justify-content:space-between;align-items:center;font-size:13px;color:rgba(100,116,139,0.92);pointer-events:none;"><span>$footerLeft</span><span>$numRight</span></div>"""
+        )
+      }
     }
   }
 
@@ -39,11 +51,32 @@ object PptxHtmlRenderer {
     isSlideshow: Boolean,
     stageBackgroundHex: String = if (isSlideshow) "#000000" else "#E2E8F0",
     transitionDirection: Int = 1, // 1 = forward, -1 = backward, 0 = none
+    selectedSpid: String? = null,
+    showAnimBadges: Boolean = false,
+    prevSlideForPreview: PptxSlidePage? = null,
   ): String {
     val canvasW = deck.canvasWidthPx
     val canvasH = deck.canvasHeightPx
     val bgCss = buildBackgroundCss(slide.background)
     val elementsHtml = renderSlideElementsHtml(deck, slide, isInteractiveSlideshow = isSlideshow)
+    val prevBgCss = prevSlideForPreview?.let { buildBackgroundCss(it.background) }
+      ?: "background: linear-gradient(135deg, #1E293B 0%, #0F172A 100%);"
+    val prevElementsHtml = prevSlideForPreview?.let { renderSlideElementsHtml(deck, it, isInteractiveSlideshow = false) }
+      ?: """<div style="position:absolute;inset:0;display:flex;align-items:center;justify-content:center;color:rgba(255,255,255,0.45);font-size:28px;font-weight:700;">Slide trước</div>"""
+
+    val badgesHtml = if (!isSlideshow && showAnimBadges) {
+      buildAnimationBadgesHtml(slide)
+    } else ""
+
+    val trJson = StringBuilder().also { slide.transition.appendJsonTo(it) }.toString()
+      .replace("</", "<\\/")
+    val tlJson = StringBuilder().also { slide.timeline.appendJsonTo(it) }.toString()
+      .replace("</", "<\\/")
+    val safePrevBg = StringBuilder().also { appendJsonQuoted(it, prevBgCss) }.toString().replace("</", "<\\/")
+    val safePrevHtml = StringBuilder().also { appendJsonQuoted(it, prevElementsHtml) }.toString().replace("</", "<\\/")
+    val safeCurrBg = StringBuilder().also { appendJsonQuoted(it, bgCss) }.toString().replace("</", "<\\/")
+    val safeCurrHtml = StringBuilder().also { appendJsonQuoted(it, elementsHtml) }.toString().replace("</", "<\\/")
+    val safeSelectedSpid = StringBuilder().also { appendJsonQuoted(it, selectedSpid.orEmpty()) }.toString()
 
     val animClass = if (isSlideshow && transitionDirection != 0) {
       when (slide.transitionType) {
@@ -89,12 +122,51 @@ object PptxHtmlRenderer {
     width: ${canvasW}px;
     height: ${canvasH}px;
     overflow: hidden;
+    perspective: 1400px;
     $bgCss
     ${if (isSlideshow) "box-shadow: 0 0 0 1px rgba(255,255,255,0.06);" else "box-shadow: 0 10px 30px rgba(15,23,42,0.22); border-radius: 3px;"}
   }
+  .preview-layer {
+    position: absolute;
+    inset: 0;
+    width: ${canvasW}px;
+    height: ${canvasH}px;
+    overflow: hidden;
+    transform-style: preserve-3d;
+    backface-visibility: hidden;
+  }
+  #pv-stage-bg { z-index: 0; display: none; pointer-events: none; }
+  #pv-prev { z-index: 1; display: none; pointer-events: none; }
+  #pv-curr { z-index: 2; }
+  #pv-badges { position: absolute; inset: 0; z-index: 4; pointer-events: none; }
+  #pv-flash { position: absolute; inset: 0; z-index: 5; background: #FFFFFF; opacity: 0; pointer-events: none; }
+  #pv-canvas { position: absolute; inset: 0; width: ${canvasW}px; height: ${canvasH}px; z-index: 6; display: none; pointer-events: none; }
   .el-box {
     position: absolute;
     transform-origin: center center;
+  }
+  .el-box.el-selected {
+    outline: 3px solid #D24726;
+    outline-offset: 2px;
+    box-shadow: 0 0 0 5px rgba(210, 71, 38, 0.22);
+    z-index: 3;
+  }
+  .anim-order-badge {
+    position: absolute;
+    min-width: 24px;
+    height: 24px;
+    padding: 0 6px;
+    border-radius: 6px;
+    background: #D24726;
+    color: #FFFFFF;
+    font-size: 13px;
+    font-weight: 800;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    box-shadow: 0 2px 6px rgba(15,23,42,0.35);
+    border: 1.5px solid #FFFFFF;
+    pointer-events: none;
   }
   .shape-svg {
     position: absolute;
@@ -145,17 +217,38 @@ object PptxHtmlRenderer {
 <div id="viewport">
   <div id="transform-layer">
     <div id="slide-canvas" class="$animClass">
-      $elementsHtml
+      <div id="pv-stage-bg" class="preview-layer"></div>
+      <div id="pv-prev" class="preview-layer"></div>
+      <div id="pv-curr" class="preview-layer" style="$bgCss">$elementsHtml</div>
+      <div id="pv-badges">$badgesHtml</div>
+      <div id="pv-flash"></div>
+      <canvas id="pv-canvas" width="1" height="1"></canvas>
     </div>
   </div>
 </div>
 <script>
+${PptxTransitionJsEngine.JS_CODE}
+${PptxAnimationJsEngine.JS_CODE}
 (function() {
   var CANVAS_W = $canvasW;
   var CANVAS_H = $canvasH;
   var IS_SLIDESHOW = ${if (isSlideshow) "true" else "false"};
+  var MEDIA_PREFIX = '$LOCAL_MEDIA_PREFIX';
+  var CURR_BG = $safeCurrBg;
+  var CURR_HTML = $safeCurrHtml;
+  var PREV_BG = $safePrevBg;
+  var PREV_HTML = $safePrevHtml;
+  var CURR_TR = $trJson;
+  var CURR_TL = $tlJson;
+  var INITIAL_SELECTED_SPID = $safeSelectedSpid;
   var viewport = document.getElementById('viewport');
   var layer = document.getElementById('transform-layer');
+  var pvStageBg = document.getElementById('pv-stage-bg');
+  var pvPrev = document.getElementById('pv-prev');
+  var pvCurr = document.getElementById('pv-curr');
+  var pvBadges = document.getElementById('pv-badges');
+  var pvFlash = document.getElementById('pv-flash');
+  var pvCanvas = document.getElementById('pv-canvas');
 
   var fitScale = 1.0;
   var userZoom = 1.0;
@@ -227,11 +320,13 @@ object PptxHtmlRenderer {
     return Math.sqrt(dx * dx + dy * dy);
   }
 
+  var startTarget = null;
   viewport.addEventListener('touchstart', function(e) {
     if (e.touches.length === 1) {
       var t = e.touches[0];
       startX = lastX = t.clientX;
       startY = lastY = t.clientY;
+      startTarget = e.target;
       moved = false;
     } else if (e.touches.length === 2) {
       moved = true;
@@ -301,6 +396,18 @@ object PptxHtmlRenderer {
       }
       lastTapTime = now;
 
+      if (!IS_SLIDESHOW && startTarget && startTarget.closest) {
+        var tappedBox = startTarget.closest('.el-box[data-spid]');
+        if (tappedBox && !tappedBox.classList.contains('media-video-box')) {
+          var spid = tappedBox.getAttribute('data-spid') || '';
+          highlightSelectedSpid(spid);
+          if (window.AndroidBridge && window.AndroidBridge.onObjectSelected) {
+            window.AndroidBridge.onObjectSelected(spid);
+          }
+          return;
+        }
+      }
+
       if (IS_SLIDESHOW && window.AndroidBridge) {
         var vw = viewport.clientWidth || window.innerWidth || 1;
         var ratio = startX / vw;
@@ -310,10 +417,164 @@ object PptxHtmlRenderer {
       }
     }
   }, { passive: true });
+
+  // ===== NORMAL VIEW OBJECT SELECTION & INLINE 60FPS PREVIEW =====
+  var pvAnims = [], pvTimers = [], pvRafs = [];
+  function highlightSelectedSpid(spid) {
+    var all = pvCurr.querySelectorAll('.el-box');
+    for (var i = 0; i < all.length; i++) {
+      if (spid && all[i].getAttribute('data-spid') === String(spid)) {
+        all[i].classList.add('el-selected');
+      } else {
+        all[i].classList.remove('el-selected');
+      }
+    }
+  }
+  window.highlightSelectedSpid = highlightSelectedSpid;
+  if (!IS_SLIDESHOW && INITIAL_SELECTED_SPID) {
+    highlightSelectedSpid(INITIAL_SELECTED_SPID);
+  }
+
+  function stopPreview() {
+    for (var i = 0; i < pvTimers.length; i++) clearTimeout(pvTimers[i]);
+    pvTimers = [];
+    for (var r = 0; r < pvRafs.length; r++) cancelAnimationFrame(pvRafs[r]);
+    pvRafs = [];
+    for (var a = 0; a < pvAnims.length; a++) {
+      try { pvAnims[a].cancel(); } catch (e) {}
+    }
+    pvAnims = [];
+    if (window.PptxTransitionEngine) window.PptxTransitionEngine.cleanup(pvCanvas);
+    pvPrev.style.display = 'none';
+    pvStageBg.style.display = 'none';
+    pvCurr.setAttribute('style', CURR_BG);
+    pvCurr.innerHTML = CURR_HTML;
+    pvBadges.style.display = '';
+    if (!IS_SLIDESHOW && INITIAL_SELECTED_SPID) highlightSelectedSpid(INITIAL_SELECTED_SPID);
+  }
+
+  var pvDeps = {
+    CANVAS_W: CANVAS_W,
+    CANVAS_H: CANVAS_H,
+    safeAnimate: function(el, kf, opts, onFinish) {
+      if (!el || !el.animate) { if (onFinish) onFinish(); return null; }
+      try {
+        var an = el.animate(kf, opts);
+        pvAnims.push(an);
+        an.onfinish = function() { if (onFinish) onFinish(); };
+        return an;
+      } catch (e) { if (onFinish) onFinish(); return null; }
+    },
+    registerRaf: function(id) { pvRafs.push(id); },
+    playSoundFile: function(fn) {
+      try { var au = new Audio(MEDIA_PREFIX + fn); var pr = au.play(); if (pr && pr.catch) pr.catch(function(){}); } catch (e) {}
+    }
+  };
+
+  window.previewCurrentTransition = function() {
+    stopPreview();
+    if (!window.PptxTransitionEngine) return;
+    pvBadges.style.display = 'none';
+    pvPrev.setAttribute('style', PREV_BG);
+    pvPrev.innerHTML = PREV_HTML;
+    pvCurr.setAttribute('style', CURR_BG);
+    pvCurr.innerHTML = CURR_HTML;
+    window.PptxTransitionEngine.play(
+      pvStageBg, pvPrev, pvCurr, pvCanvas, pvFlash,
+      CURR_TR, false, pvDeps, function() {
+        pvBadges.style.display = '';
+        if (INITIAL_SELECTED_SPID) highlightSelectedSpid(INITIAL_SELECTED_SPID);
+      }
+    );
+  };
+
+  window.previewCurrentAnimations = function() {
+    stopPreview();
+    if (!window.PptxAnimationEngine) return;
+    pvBadges.style.display = 'none';
+    pvCurr.setAttribute('style', CURR_BG);
+    pvCurr.innerHTML = CURR_HTML;
+    var tl = CURR_TL || { auto: [], steps: [] };
+    var allGroups = [];
+    if (tl.auto && tl.auto.length > 0) allGroups.push(tl.auto);
+    var st = tl.steps || [];
+    for (var i = 0; i < st.length; i++) {
+      if (st[i] && st[i].length > 0) allGroups.push(st[i]);
+    }
+    if (allGroups.length === 0) {
+      pvBadges.style.display = '';
+      return;
+    }
+    // Pre-hide entrance targets
+    var seen = {};
+    for (var g = 0; g < allGroups.length; g++) {
+      for (var k = 0; k < allGroups[g].length; k++) {
+        var fx = allGroups[g][k];
+        var key = fx.spid + '|' + (fx.paraStart != null ? fx.paraStart : '*');
+        if (!seen[key]) {
+          seen[key] = fx;
+          if (fx.cls === 'entr') {
+            var tg = window.PptxAnimationEngine.resolveTargets(pvCurr, fx);
+            for (var j = 0; j < tg.length; j++) {
+              tg[j].style.visibility = 'hidden';
+              tg[j].style.opacity = '0';
+            }
+          }
+        }
+      }
+    }
+    var pvState = { pendingHideOnNextClick: [] };
+    function playGroup(idx) {
+      if (idx >= allGroups.length) {
+        pvTimers.push(setTimeout(stopPreview, 900));
+        return;
+      }
+      var list = allGroups[idx];
+      var rem = list.length;
+      var next = function() {
+        rem--;
+        if (rem <= 0) {
+          pvTimers.push(setTimeout(function() { playGroup(idx + 1); }, 220));
+        }
+      };
+      for (var m = 0; m < list.length; m++) {
+        (function(eff) {
+          var d = Math.max(0, eff.delay || 0);
+          var fire = function() {
+            window.PptxAnimationEngine.playSingleEffect(pvCurr, eff, false, pvDeps, pvState, next);
+          };
+          if (d > 0) pvTimers.push(setTimeout(fire, d)); else fire();
+        })(list[m]);
+      }
+    }
+    playGroup(0);
+  };
 })();
 </script>
 </body>
 </html>"""
+  }
+
+  private fun buildAnimationBadgesHtml(slide: PptxSlidePage): String {
+    val flat = slide.timeline.flattenedMainEffects()
+    if (flat.isEmpty()) return ""
+    val orderBySpid = LinkedHashMap<String, MutableList<Int>>()
+    var stepCounter = 0
+    flat.forEach { fx ->
+      if (fx.triggerType == "click" || stepCounter == 0) {
+        stepCounter += 1
+      }
+      orderBySpid.getOrPut(fx.spid) { mutableListOf() }.add(stepCounter)
+    }
+    val sb = StringBuilder()
+    for (el in slide.elements) {
+      val nums = orderBySpid[el.spid] ?: continue
+      val left = (EmuMetrics.emuToPx(el.xEmu) - 8.0).coerceAtLeast(2.0)
+      val top = (EmuMetrics.emuToPx(el.yEmu) - 8.0).coerceAtLeast(2.0)
+      val label = nums.distinct().take(3).joinToString(",")
+      sb.append("""<div class="anim-order-badge" style="left:${fmt(left)}px; top:${fmt(top)}px;">$label</div>""")
+    }
+    return sb.toString()
   }
 
   internal fun buildBackgroundCss(bg: PptxBackground): String = when (bg) {
@@ -332,7 +593,13 @@ object PptxHtmlRenderer {
 
   private fun buildElementIdentityAttrs(el: PptxElement): String = buildString {
     if (el.spid.isNotBlank()) append(""" data-spid="${escapeAttr(el.spid)}"""")
-    if (el.name.isNotBlank()) append(""" data-spname="${escapeAttr(el.name)}"""")
+    if (el.name.isNotBlank()) {
+      val escName = escapeAttr(el.name)
+      append(""" data-spname="$escName" data-name="$escName"""")
+    }
+    if (el.rotationDeg != 0f) append(""" data-base-rot="${fmt(el.rotationDeg)}"""")
+    if (el.flipH) append(""" data-flip-h="1"""")
+    if (el.flipV) append(""" data-flip-v="1"""")
     el.hyperlink?.let { hl ->
       append(""" data-hlink="${escapeAttr(hl.toDataAttrValue())}"""")
     }
@@ -345,6 +612,14 @@ object PptxHtmlRenderer {
     val h = EmuMetrics.emuToPx(el.cyEmu).coerceAtLeast(2.0)
 
     val boxTransform = buildTransformCss(el.rotationDeg, el.flipH, el.flipV)
+    val shadowCss = if (el.hasShadow) "filter: drop-shadow(0px 4px 6px rgba(15,23,42,0.28));" else ""
+    val idAttrs = buildElementIdentityAttrs(el)
+
+    if (el.chartData != null) {
+      val chartSvg = PptxDesignCatalog.buildChartSvg(el.chartData, w, h)
+      return """<div class="el-box"$idAttrs style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; $boxTransform $shadowCss">$chartSvg</div>"""
+    }
+
     val hasVisualShape = el.fill !is PptxFill.None || (el.strokeColorHex != null && el.strokeWidthPt > 0f) || el.isConnector
 
     val svgPart = if (hasVisualShape) buildShapeSvg(el, w, h, slideNumber) else ""
@@ -363,8 +638,7 @@ object PptxHtmlRenderer {
       """<div class="shape-text" style="justify-content:$justify; padding:${fmt(padT)}px ${fmt(padR)}px ${fmt(padB)}px ${fmt(padL)}px; $textFlip $wrapStyle">${renderParagraphsHtml(el.paragraphs, includeParaIndex = true)}</div>"""
     } else ""
 
-    val idAttrs = buildElementIdentityAttrs(el)
-    return """<div class="el-box"$idAttrs style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; $boxTransform">$svgPart$textPart</div>"""
+    return """<div class="el-box"$idAttrs style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; $boxTransform $shadowCss">$svgPart$textPart</div>"""
   }
 
   private fun buildShapeSvg(el: PptxShapeElement, w: Double, h: Double, slideNumber: Int): String {
@@ -539,7 +813,7 @@ object PptxHtmlRenderer {
       val controlsAttr = if (isInteractiveSlideshow) "" else ""
       val nativeClickJs = "event.stopPropagation();if(window.AndroidBridge&&window.AndroidBridge.onPlayEmbeddedVideo){window.AndroidBridge.onPlayEmbeddedVideo('$safeFileArg',${el.loop},${el.mute});}"
       val badge = """<div class="media-badge media-play-btn" data-media-toggle="${escapeAttr(el.spid)}" onclick="$nativeClickJs" style="position:absolute;left:50%;top:50%;transform:translate(-50%,-50%);background:rgba(15,23,42,0.82);color:#fff;border:2px solid rgba(255,255,255,0.75);border-radius:999px;padding:10px 18px;font-size:15px;font-weight:700;display:flex;align-items:center;gap:6px;pointer-events:auto;cursor:pointer;">&#9654; Phát Video</div>"""
-      return """<div class="el-box media-box media-video-box"$idAttrs data-media-kind="video" onclick="$nativeClickJs" style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; overflow:hidden; background:#000; cursor:pointer; $borderRadius $borderCss $transform"><video class="pptx-media-video" data-media-spid="${escapeAttr(el.spid)}" src="$videoUrl"$posterAttr playsinline preload="metadata"$controlsAttr style="width:100%;height:100%;object-fit:contain;display:block;pointer-events:none;"></video>$badge</div>"""
+      return """<div class="el-box media-box media-video-box"$idAttrs data-media-kind="video" data-video-file="$safeFileArg" data-video-loop="${if (el.loop) "1" else "0"}" data-video-mute="${if (el.mute) "1" else "0"}" onclick="$nativeClickJs" style="left:${fmt(left)}px; top:${fmt(top)}px; width:${fmt(w)}px; height:${fmt(h)}px; overflow:hidden; background:#000; cursor:pointer; $borderRadius $borderCss $transform"><video class="pptx-media-video" data-media-spid="${escapeAttr(el.spid)}" src="$videoUrl"$posterAttr playsinline preload="metadata"$controlsAttr style="width:100%;height:100%;object-fit:contain;display:block;pointer-events:none;"></video>$badge</div>"""
     }
 
     // Embedded Audio element
@@ -681,11 +955,15 @@ object PptxHtmlRenderer {
             else -> "none"
           }
           val fontCss = run.fontFamily?.takeIf { it.isNotBlank() }?.let {
-            "font-family:'${escapeAttr(it)}', -apple-system, Roboto, sans-serif;"
+            "font-family:'${escapeAttr(it)}', 'Noto Sans Khmer', -apple-system, Roboto, sans-serif;"
           }.orEmpty()
+          val highlightCss = run.highlightColorHex?.takeIf { it.isNotBlank() }?.let {
+            "background-color:${safeColor(it, "#FEF08A")}; padding:0 2px; border-radius:2px;"
+          }.orEmpty()
+          val textShadowCss = if (run.hasShadow) "text-shadow: 1px 2px 3px rgba(15,23,42,0.42);" else ""
           val hlAttr = run.hyperlink?.let { """ class="hlink-run" data-hlink="${escapeAttr(it.toDataAttrValue())}"""" }.orEmpty()
           sb.append(
-            """<span$hlAttr style="font-size:${fmt(szPx)}px; font-weight:$weight; font-style:$style; text-decoration:$deco; color:${rgbaCss(run.colorHex, run.colorAlpha)}; $fontCss">${escapeHtml(run.text)}</span>"""
+            """<span$hlAttr style="font-size:${fmt(szPx)}px; font-weight:$weight; font-style:$style; text-decoration:$deco; color:${rgbaCss(run.colorHex, run.colorAlpha)}; $fontCss $highlightCss $textShadowCss">${escapeHtml(run.text)}</span>"""
           )
         }
       }

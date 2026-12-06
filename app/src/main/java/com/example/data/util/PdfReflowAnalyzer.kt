@@ -119,6 +119,25 @@ object PdfReflowAnalyzer {
       }
     }
 
+  /**
+   * Extracts clean Unicode text for a single 0-based page index on Dispatchers.IO using pdfbox-android,
+   * preserving Vietnamese diacritics, English, and Khmer Unicode (\u1780..\u17FF).
+   */
+  suspend fun extractPageTextForTts(file: File, pageIndex: Int): String =
+    withContext(Dispatchers.IO) {
+      runCatching {
+        PDDocument.load(file).use { doc ->
+          if (pageIndex !in 0 until doc.numberOfPages) return@use ""
+          val stripper = PDFTextStripper().apply {
+            startPage = pageIndex + 1
+            endPage = pageIndex + 1
+            sortByPosition = true
+          }
+          stripper.getText(doc).trim()
+        }
+      }.getOrDefault("")
+    }
+
   private fun analyzeSinglePageSafe(doc: PDDocument, pageIndex: Int): PdfPageReflowResult {
     return runCatching {
       val page = doc.getPage(pageIndex)

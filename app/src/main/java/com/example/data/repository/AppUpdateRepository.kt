@@ -5,6 +5,7 @@ import android.content.Intent
 import android.net.Uri
 import android.os.Build
 import android.provider.Settings
+import androidx.annotation.Keep
 import androidx.core.content.FileProvider
 import com.example.BuildConfig
 import com.example.data.remote.GitHubReleaseDto
@@ -17,6 +18,7 @@ import okhttp3.Request
 import java.io.File
 import java.io.FileOutputStream
 
+@Keep
 data class AppUpdateInfo(
   val versionName: String,
   val versionCode: Int?,
@@ -26,20 +28,66 @@ data class AppUpdateInfo(
   val apkFileName: String?,
   val apkSizeBytes: Long,
   val releasePageUrl: String,
+  val releaseId: Long = 0L,
+  val rawTagName: String = "",
 )
 
+@Keep
 sealed interface UpdateCheckResult {
+  @Keep
   data class UpdateAvailable(val info: AppUpdateInfo) : UpdateCheckResult
+  @Keep
   data class UpToDate(val currentVersionName: String, val currentVersionCode: Int) : UpdateCheckResult
+  @Keep
   data object NoReleasesYet : UpdateCheckResult
+  @Keep
   data class Error(val message: String) : UpdateCheckResult
 }
 
+@Keep
 object VersionComparator {
   private val versionCodeRegex = Regex("""versionCode\s*[:=]\s*(\d+)""", RegexOption.IGNORE_CASE)
+  private val leadingVersionPrefixRegex = Regex("""^[vV][._\-\s]*""")
+  private val dmyDateRegex = Regex("""(?:^|[vV][._\-\s]*)(\d{1,2})[./\-](\d{1,2})[./\-](\d{4})(?:$|[^\d])""")
+  private val ymdDateRegex = Regex("""(?:^|[vV][._\-\s]*)(\d{4})[./\-](\d{1,2})[./\-](\d{1,2})(?:$|[^\d])""")
 
+  /**
+   * Normalizes version or tag names such as "V.04.12.2026", "v.1.0.2", or "v1.0.5-beta"
+   * into clean version strings ("04.12.2026", "1.0.2", "1.0.5") without leading dots.
+   */
   fun normalizeVersionName(raw: String): String {
-    return raw.trim().removePrefix("v").removePrefix("V").substringBefore("-").trim()
+    val trimmed = raw.trim()
+    if (trimmed.isEmpty()) return ""
+    return trimmed
+      .replaceFirst(leadingVersionPrefixRegex, "")
+      .substringBefore("-")
+      .trim()
+  }
+
+  /**
+   * Converts date-formatted tags like "V.04.12.2026" or "01.01.2027" into chronological
+   * integer keys `yyyyMMdd` (e.g., 20261204, 20270101). Returns null for non-date tags.
+   */
+  fun parseDateTagToYyyyMmDd(raw: String): Int? {
+    val cleaned = raw.trim()
+    if (cleaned.isEmpty()) return null
+    dmyDateRegex.find(cleaned)?.let { match ->
+      val day = match.groupValues[1].toIntOrNull() ?: return null
+      val month = match.groupValues[2].toIntOrNull() ?: return null
+      val year = match.groupValues[3].toIntOrNull() ?: return null
+      if (year in 2020..2100 && month in 1..12 && day in 1..31) {
+        return year * 10000 + month * 100 + day
+      }
+    }
+    ymdDateRegex.find(cleaned)?.let { match ->
+      val year = match.groupValues[1].toIntOrNull() ?: return null
+      val month = match.groupValues[2].toIntOrNull() ?: return null
+      val day = match.groupValues[3].toIntOrNull() ?: return null
+      if (year in 2020..2100 && month in 1..12 && day in 1..31) {
+        return year * 10000 + month * 100 + day
+      }
+    }
+    return null
   }
 
   fun parseVersionCodeFromBody(body: String?): Int? {
@@ -50,12 +98,22 @@ object VersionComparator {
   fun parseSemverParts(raw: String): List<Int> {
     val normalized = normalizeVersionName(raw)
     if (normalized.isBlank()) return listOf(0)
-    return normalized.split(".").map { part ->
-      part.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
-    }
+    return normalized
+      .split(".")
+      .filter { it.isNotBlank() }
+      .map { part ->
+        part.takeWhile { it.isDigit() }.toIntOrNull() ?: 0
+      }
+      .ifEmpty { listOf(0) }
   }
 
   fun compareSemver(remoteVersion: String, currentVersion: String): Int {
+    val remoteDate = parseDateTagToYyyyMmDd(remoteVersion)
+    val currentDate = parseDateTagToYyyyMmDd(currentVersion)
+    if (remoteDate != null && currentDate != null) {
+      return remoteDate.compareTo(currentDate)
+    }
+
     val remoteParts = parseSemverParts(remoteVersion)
     val currentParts = parseSemverParts(currentVersion)
     val maxLen = maxOf(remoteParts.size, currentParts.size)
@@ -72,11 +130,71 @@ object VersionComparator {
     currentVersionCode: Int,
     remoteTag: String,
     remoteVersionCode: Int?,
+    remoteReleaseId: Long? = null,
+    lastInstalledReleaseId: Long? = null,
+    lastInstalledTag: String? = null,
   ): Boolean {
+    val normRemote = normalizeVersionName(remoteTag)
+    val normCurrent = normalizeVersionName(currentVersionName)
+    val normInstalledTag = lastInstalledTag?.let { normalizeVersionName(it) }.orEmpty()
+
+    if (normRemote.isBlank()) return false
+
+    // 1. Priority release ID check: if the exact GitHub release ID was already installed, it's up to date
+    if (remoteReleaseId != null && remoteReleaseId > 0L &&
+      lastInstalledReleaseId != null && lastInstalledReleaseId > 0L &&
+      remoteReleaseId == lastInstalledReleaseId
+    ) {
+      return false
+    }
+
+    // 2. If normalized remote tag matches currently installed versionName (and remoteVersionCode is not higher)
+    if (normRemote.equals(normCurrent, ignoreCase = true)) {
+      if (remoteVersionCode != null && remoteVersionCode > currentVersionCode) {
+        return true
+      }
+      return false
+    }
+
+    // 3. If normalized remote tag matches last installed tag in SharedPreferences
+    if (normInstalledTag.isNotBlank() && normRemote.equals(normInstalledTag, ignoreCase = true)) {
+      if (remoteReleaseId != null && lastInstalledReleaseId != null &&
+        remoteReleaseId > 0L && lastInstalledReleaseId > 0L &&
+        remoteReleaseId != lastInstalledReleaseId
+      ) {
+        return true
+      }
+      return false
+    }
+
+    // 4. Smart date-tag comparison (V.dd.MM.yyyy -> yyyyMMdd, e.g. V.04.12.2026 -> 20261204)
+    val remoteDateKey = parseDateTagToYyyyMmDd(remoteTag)
+    val baselineDateKey = parseDateTagToYyyyMmDd(normInstalledTag.ifBlank { currentVersionName })
+      ?: parseDateTagToYyyyMmDd(currentVersionName)
+    if (remoteDateKey != null) {
+      return if (baselineDateKey != null) {
+        remoteDateKey > baselineDateKey
+      } else {
+        // Remote uses date tag V.dd.MM.yyyy and differs from currently installed non-date versionName
+        true
+      }
+    }
+
+    // 5. Explicit versionCode from release body
     if (remoteVersionCode != null && remoteVersionCode > currentVersionCode) {
       return true
     }
-    return compareSemver(remoteTag, currentVersionName) > 0
+
+    // 6. Release ID comparison when both IDs are present and tag_name differs
+    if (remoteReleaseId != null && remoteReleaseId > 0L &&
+      lastInstalledReleaseId != null && lastInstalledReleaseId > 0L &&
+      remoteReleaseId != lastInstalledReleaseId
+    ) {
+      return true
+    }
+
+    // 7. Standard semantic version comparison (v1.0.x)
+    return compareSemver(remoteTag, normInstalledTag.ifBlank { currentVersionName }) > 0
   }
 }
 
@@ -87,121 +205,57 @@ class AppUpdateRepository(
 ) {
   companion object {
     const val GITHUB_OWNER = "giaitri849"
-    const val GITHUB_REPO = "EDU-OFFICE"
+    const val GITHUB_REPO = "OFFICE-MOBILE"
     const val WORKFLOW_FILE = "main.yml"
     const val REPO_URL = "https://github.com/$GITHUB_OWNER/$GITHUB_REPO"
+    const val LATEST_RELEASE_API_URL = "https://api.github.com/repos/$GITHUB_OWNER/$GITHUB_REPO/releases/latest"
     const val WORKFLOW_URL = "$REPO_URL/actions/workflows/$WORKFLOW_FILE"
+
+    private const val UPDATE_PREFS_NAME = "edu_office_update_prefs"
+    const val KEY_LAST_INSTALLED_RELEASE_ID = "last_installed_release_id"
+    const val KEY_LAST_INSTALLED_TAG = "last_installed_tag"
+  }
+
+  private val prefs by lazy {
+    context.getSharedPreferences(UPDATE_PREFS_NAME, Context.MODE_PRIVATE)
+  }
+
+  fun getLastInstalledReleaseId(): Long =
+    prefs.getLong(KEY_LAST_INSTALLED_RELEASE_ID, 0L)
+
+  fun getLastInstalledTag(): String? =
+    prefs.getString(KEY_LAST_INSTALLED_TAG, null)?.takeIf { it.isNotBlank() }
+
+  fun saveLastInstalledRelease(releaseId: Long, tagName: String) {
+    prefs.edit().apply {
+      if (releaseId > 0L) {
+        putLong(KEY_LAST_INSTALLED_RELEASE_ID, releaseId)
+      }
+      if (tagName.isNotBlank()) {
+        putString(KEY_LAST_INSTALLED_TAG, tagName.trim())
+      }
+      apply()
+    }
   }
 
   suspend fun checkLatestRelease(): UpdateCheckResult = withContext(Dispatchers.IO) {
     try {
-      // 1. Fetch Releases from giaitri849/EDU-OFFICE (published automatically by main.yml with APK asset)
-      val releases = mutableListOf<GitHubReleaseDto>()
-      val latestResp = runCatching {
-        api.getLatestRelease(owner = GITHUB_OWNER, repo = GITHUB_REPO)
-      }.getOrNull()
-      if (latestResp != null && latestResp.isSuccessful) {
-        latestResp.body()?.takeIf { !it.draft }?.let { releases.add(it) }
-      }
-      val listResp = runCatching {
-        api.listReleases(owner = GITHUB_OWNER, repo = GITHUB_REPO, perPage = 10)
-      }.getOrNull()
-      if (listResp != null && listResp.isSuccessful) {
-        listResp.body().orEmpty()
-          .filterNot { it.draft }
-          .forEach { rel ->
-            if (releases.none { it.tagName == rel.tagName }) {
-              releases.add(rel)
-            }
-          }
-      }
+      // 1. Primary call: https://api.github.com/repos/giaitri849/OFFICE-MOBILE/releases/latest
+      val latestResp = api.getLatestRelease(owner = GITHUB_OWNER, repo = GITHUB_REPO)
 
-      // 2. Also inspect latest successful main.yml workflow run from giaitri849/EDU-OFFICE
-      val latestRun = runCatching {
-        val wfResp = api.listWorkflowRuns(
-          owner = GITHUB_OWNER,
-          repo = GITHUB_REPO,
-          workflowId = WORKFLOW_FILE,
-          status = "success",
-          perPage = 5,
-        )
-        if (wfResp.isSuccessful) {
-          wfResp.body()?.workflowRuns
-            ?.firstOrNull { it.conclusion.equals("success", ignoreCase = true) || it.status == "completed" }
-        } else null
-      }.getOrNull()
-
-      val currentName = BuildConfig.VERSION_NAME
-      val currentCode = BuildConfig.VERSION_CODE
-
-      // Pick the best release (prefer newest non-draft release that carries an .apk asset)
-      val bestRelease = releases.firstOrNull { rel ->
-        rel.assets.any { it.name.endsWith(".apk", ignoreCase = true) && it.browserDownloadUrl.isNotBlank() }
-      } ?: releases.firstOrNull()
-
-      if (bestRelease != null) {
-        val releaseResult = mapReleaseToResult(bestRelease)
-        if (releaseResult is UpdateCheckResult.UpdateAvailable) {
-          return@withContext releaseResult
-        }
-      }
-
-      // 3. Check if main.yml has a newer successful build than current app version
-      if (latestRun != null && latestRun.runNumber > 0) {
-        val runVersionCode = 1 + latestRun.runNumber
-        val runVersionName = "1.0.${latestRun.runNumber}"
-        val isRunNewer = VersionComparator.isNewerVersion(
-          currentVersionName = currentName,
-          currentVersionCode = currentCode,
-          remoteTag = "v$runVersionName",
-          remoteVersionCode = runVersionCode,
-        )
-        if (isRunNewer) {
-          val matchingRelease = releases.firstOrNull { rel ->
-            val relCode = VersionComparator.parseVersionCodeFromBody(rel.body)
-            relCode == runVersionCode ||
-              VersionComparator.normalizeVersionName(rel.tagName) == runVersionName
-          } ?: bestRelease
-          val apkAsset = matchingRelease?.assets?.firstOrNull {
-            it.name.endsWith(".apk", ignoreCase = true) && it.browserDownloadUrl.isNotBlank()
-          }
-          val commitMsg = latestRun.headCommit?.message?.trim()
-            ?: latestRun.displayTitle?.trim()
-            ?: "Bản nâng cấp mới từ workflow main.yml (#${latestRun.runNumber})."
-          return@withContext UpdateCheckResult.UpdateAvailable(
-            AppUpdateInfo(
-              versionName = runVersionName,
-              versionCode = runVersionCode,
-              releaseTitle = "Edu Office v$runVersionName (Build #${latestRun.runNumber})",
-              changelog = "$commitMsg\n\nNguồn cập nhật: $WORKFLOW_URL",
-              apkDownloadUrl = apkAsset?.browserDownloadUrl,
-              apkFileName = apkAsset?.name ?: "Edu-Office-v$runVersionName.apk",
-              apkSizeBytes = apkAsset?.size ?: 0L,
-              releasePageUrl = matchingRelease?.htmlUrl?.takeIf { it.isNotBlank() }
-                ?: latestRun.htmlUrl.ifBlank { WORKFLOW_URL },
-            )
-          )
-        }
-        return@withContext UpdateCheckResult.UpToDate(
-          currentVersionName = currentName,
-          currentVersionCode = currentCode,
-        )
-      }
-
-      if (bestRelease != null) {
-        return@withContext UpdateCheckResult.UpToDate(
-          currentVersionName = currentName,
-          currentVersionCode = currentCode,
-        )
-      }
-
-      val errCode = latestResp?.code() ?: listResp?.code()
-      if (errCode != null && errCode != 404 && errCode !in 200..299) {
+      if (!latestResp.isSuccessful) {
+        val httpCode = latestResp.code()
         return@withContext UpdateCheckResult.Error(
-          "Không thể kiểm tra cập nhật từ $GITHUB_OWNER/$GITHUB_REPO (HTTP $errCode)."
+          "Không thể kiểm tra cập nhật từ kho $GITHUB_OWNER/$GITHUB_REPO (HTTP $httpCode)."
         )
       }
-      UpdateCheckResult.NoReleasesYet
+
+      val latestRelease = latestResp.body()
+      if (latestRelease == null || latestRelease.draft) {
+        return@withContext UpdateCheckResult.NoReleasesYet
+      }
+
+      mapReleaseToResult(latestRelease)
     } catch (e: CancellationException) {
       throw e
     } catch (e: Exception) {
@@ -211,45 +265,64 @@ class AppUpdateRepository(
     }
   }
 
-  private fun mapReleaseToResult(release: GitHubReleaseDto): UpdateCheckResult {
-    val remoteVersionName = VersionComparator.normalizeVersionName(release.tagName)
-      .ifBlank { VersionComparator.normalizeVersionName(release.name.orEmpty()) }
+  internal fun mapReleaseToResult(release: GitHubReleaseDto): UpdateCheckResult {
+    val rawTag = release.tagName.trim().ifBlank { release.name?.trim().orEmpty() }
+    val remoteVersionName = VersionComparator.normalizeVersionName(rawTag)
+      .ifBlank { rawTag }
     val remoteVersionCode = VersionComparator.parseVersionCodeFromBody(release.body)
     val currentName = BuildConfig.VERSION_NAME
     val currentCode = BuildConfig.VERSION_CODE
 
+    val lastInstalledId = getLastInstalledReleaseId().takeIf { it > 0L }
+    val lastInstalledTag = getLastInstalledTag()
+
+    // If current app's VERSION_NAME already matches the remote tag, sync release ID into prefs
+    if (VersionComparator.normalizeVersionName(currentName).equals(remoteVersionName, ignoreCase = true) &&
+      release.id > 0L
+    ) {
+      saveLastInstalledRelease(release.id, rawTag)
+    }
+
     val hasUpdate = VersionComparator.isNewerVersion(
       currentVersionName = currentName,
       currentVersionCode = currentCode,
-      remoteTag = remoteVersionName,
+      remoteTag = rawTag,
       remoteVersionCode = remoteVersionCode,
+      remoteReleaseId = release.id.takeIf { it > 0L },
+      lastInstalledReleaseId = lastInstalledId,
+      lastInstalledTag = lastInstalledTag,
     )
 
     if (!hasUpdate) {
       return UpdateCheckResult.UpToDate(
-        currentVersionName = currentName,
+        currentVersionName = lastInstalledTag?.let { VersionComparator.normalizeVersionName(it) }
+          ?.takeIf { it.isNotBlank() }
+          ?: VersionComparator.normalizeVersionName(currentName).ifBlank { currentName },
         currentVersionCode = currentCode,
       )
     }
 
-    val apkAsset = release.assets.firstOrNull {
-      it.name.endsWith(".apk", ignoreCase = true) && it.browserDownloadUrl.isNotBlank()
+    // Find asset ending with .apk (case-insensitive, e.g. Edu.Office.V.04.12.2026.apk)
+    val apkAsset = release.assets.firstOrNull { asset ->
+      asset.name.trim().endsWith(".apk", ignoreCase = true) && asset.browserDownloadUrl.isNotBlank()
     }
     val changelog = release.body
       ?.trim()
       ?.takeIf { it.isNotBlank() }
-      ?: "Cập nhật tính năng mới và cải thiện hiệu năng từ $GITHUB_OWNER/$GITHUB_REPO."
+      ?: "Bản phát hành mới (${rawTag.ifBlank { remoteVersionName }}) từ kho $GITHUB_OWNER/$GITHUB_REPO."
 
     return UpdateCheckResult.UpdateAvailable(
       AppUpdateInfo(
-        versionName = remoteVersionName.ifBlank { release.tagName },
+        versionName = remoteVersionName.ifBlank { rawTag },
         versionCode = remoteVersionCode,
-        releaseTitle = release.name?.takeIf { it.isNotBlank() } ?: "Edu Office v$remoteVersionName",
+        releaseTitle = release.name?.takeIf { it.isNotBlank() } ?: "Edu Office $rawTag",
         changelog = changelog,
         apkDownloadUrl = apkAsset?.browserDownloadUrl,
-        apkFileName = apkAsset?.name,
+        apkFileName = apkAsset?.name ?: "Edu.Office.$rawTag.apk",
         apkSizeBytes = apkAsset?.size ?: 0L,
-        releasePageUrl = release.htmlUrl.ifBlank { WORKFLOW_URL },
+        releasePageUrl = release.htmlUrl.ifBlank { REPO_URL },
+        releaseId = release.id,
+        rawTagName = rawTag,
       )
     )
   }
@@ -260,7 +333,7 @@ class AppUpdateRepository(
     onProgress: (Float) -> Unit,
   ): Result<File> = withContext(Dispatchers.IO) {
     try {
-      val updatesDir = File(context.cacheDir, "apk_updates").apply { mkdirs() }
+      val updatesDir = File(context.cacheDir, "updates").apply { mkdirs() }
       updatesDir.listFiles()?.forEach { it.delete() }
 
       val safeFileName = (fileName ?: "EduOffice-update.apk")
@@ -271,11 +344,12 @@ class AppUpdateRepository(
       val request = Request.Builder()
         .url(downloadUrl)
         .header("User-Agent", "EduOffice-Android")
+        .header("Accept", "application/octet-stream, */*")
         .build()
 
       httpClient.newCall(request).execute().use { response ->
         if (!response.isSuccessful) {
-          error("Tải file APK thất bại (HTTP ${response.code}).")
+          error("Tải file APK từ $GITHUB_OWNER/$GITHUB_REPO thất bại (HTTP ${response.code}).")
         }
         val body = response.body ?: error("Nội dung APK tải về trống.")
         val totalBytes = body.contentLength()

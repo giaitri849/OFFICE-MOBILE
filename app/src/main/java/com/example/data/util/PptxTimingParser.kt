@@ -1,25 +1,32 @@
 package com.example.data.util
 
+import androidx.annotation.Keep
 import org.xmlpull.v1.XmlPullParser
 import java.util.Locale
 
 /**
  * Pure-Kotlin OOXML parser for PowerPoint slide transitions (<p:transition>, <p14:transition>,
- * <mc:AlternateContent>) and object animation timelines (<p:timing> -> <p:tnLst>).
+ * <p15:*>, <p159:morph>, <mc:AlternateContent>) and full 4-group object animation timelines
+ * (<p:timing> -> <p:tnLst> & <p:bldLst>).
  *
- * Isolates every XML node in runCatching so complex/unfamiliar OOXML constructs never crash.
+ * Every XML step is isolated in runCatching so complex/unfamiliar OOXML constructs never crash.
  */
+@Keep
 object PptxTimingParser {
 
   private val RECOGNIZED_TRANSITIONS = setOf(
-    "fade", "push", "wipe", "split", "cover", "pull", "cut", "zoom", "wheel",
-    "blinds", "checker", "comb", "dissolve", "randombar", "wedge", "strips",
-    "circle", "diamond", "plus", "cube", "doors", "box", "pan", "flash",
-    "curtains", "ripple", "vortex", "morph", "prism", "ferris", "gallery",
-    "conveyor", "rotate", "window", "orbit", "flythrough", "shred", "glitter",
-    "honeycomb", "origami", "airplane", "wind", "prestige", "fracture", "crush",
-    "peeloff", "pagecurldouble", "pagecurlsingle", "drape", "fallover", "reveal",
-    "switch", "flip", "newsflash", "random"
+    // Subtle (Tinh tế)
+    "cut", "fade", "push", "wipe", "split", "reveal", "randombar",
+    "circle", "diamond", "plus", "pull", "cover", "flash", "fallover", "drape", "morph",
+    // Exciting (Hấp dẫn)
+    "curtains", "wind", "prestige", "fracture", "crush", "peeloff",
+    "pagecurlsingle", "pagecurldouble", "airplane", "origami",
+    "dissolve", "checker", "blinds", "wheel", "ripple", "honeycomb",
+    "glitter", "vortex", "shred", "switch", "flip", "gallery",
+    "cube", "doors", "box", "comb", "zoom", "newsflash",
+    "wedge", "strips", "prism", "random",
+    // Dynamic Content (Nội dung động)
+    "pan", "ferris", "conveyor", "rotate", "window", "orbit", "flythrough",
   )
 
   fun parseAlternateTransition(
@@ -64,15 +71,15 @@ object PptxTimingParser {
     }
 
     val chosen = choiceSpec ?: return fallbackSpec
-    if (chosen.type == "none" && fallbackSpec != null && fallbackSpec!!.type != "none") {
+    if (chosen.type == "none" && fallbackSpec != null && fallbackSpec.type != "none") {
       return fallbackSpec
     }
-    // Preserve sound or advTm from fallback if missing in Choice
     val fb = fallbackSpec
     return if (fb != null) {
       chosen.copy(
         advTmMs = chosen.advTmMs ?: fb.advTmMs,
         soundMediaFileName = chosen.soundMediaFileName ?: fb.soundMediaFileName,
+        soundPreset = chosen.soundPreset ?: fb.soundPreset,
       )
     } else {
       chosen
@@ -100,7 +107,11 @@ object PptxTimingParser {
     var dir = ""
     var orient = ""
     var inOut = ""
+    var thruBlk = false
+    var spokes = 1
+    var morphOption = ""
     var soundFile: String? = null
+    var soundPreset: String? = null
 
     runCatching {
       var event = parser.next()
@@ -110,10 +121,33 @@ object PptxTimingParser {
           val tagLower = tag.lowercase(Locale.US)
           when {
             tag == "sndAc" -> {
-              soundFile = parseSoundAction(parser, rels, mediaMap) ?: soundFile
+              val (file, preset) = parseSoundAction(parser, rels, mediaMap)
+              if (file != null) soundFile = file
+              if (preset != null) soundPreset = preset
             }
-            tag == "extLst" -> {
-              // Inside p:transition -> p:extLst may contain p159:transition or p14 extensions
+            tag == "extLst" || tag == "ext" -> {
+              // Descend into extLst to read p159:transition / p159:morph / p15:* extensions
+            }
+            tagLower == "transition" -> {
+              // Nested extension transition (e.g. p159:transition)
+              attrInt(parser, "dur")?.takeIf { it > 0 }?.let { /* kept by outer if present */ }
+            }
+            tagLower == "prsttrans" -> {
+              val prst = attrValue(parser, "prst").orEmpty().trim()
+              if (prst.isNotEmpty() && prst.lowercase(Locale.US) in RECOGNIZED_TRANSITIONS) {
+                type = normalizeTransitionName(prst)
+                attrValue(parser, "dir")?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let { rawD ->
+                  if (rawD == "in" || rawD == "out") inOut = rawD else dir = rawD
+                }
+                attrValue(parser, "orient")?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let { orient = it }
+                attrValue(parser, "inOut")?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let { inOut = it }
+                if (dir.isEmpty() && (attrValue(parser, "invX") == "1" || attrValue(parser, "invX").equals("true", true))) {
+                  dir = "r"
+                }
+                if (attrValue(parser, "invY") == "1" || attrValue(parser, "invY").equals("true", true)) {
+                  dir = if (dir == "r") "rd" else "d"
+                }
+              }
             }
             tagLower in RECOGNIZED_TRANSITIONS -> {
               type = normalizeTransitionName(tag)
@@ -125,9 +159,14 @@ object PptxTimingParser {
               }
               attrValue(parser, "orient")?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let { orient = it }
               attrValue(parser, "inOut")?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() }?.let { inOut = it }
-              if (type == "cut" && attrValue(parser, "thruBlk") == "1") {
-                type = "fade"
+              attrValue(parser, "pattern")?.lowercase(Locale.US)?.takeIf { it.isNotEmpty() && orient.isEmpty() }?.let {
+                orient = it
               }
+              if (attrValue(parser, "thruBlk") == "1" || attrValue(parser, "thruBlk").equals("true", true)) {
+                thruBlk = true
+              }
+              attrInt(parser, "spokes")?.let { spokes = it.coerceIn(1, 8) }
+              attrValue(parser, "option")?.trim()?.takeIf { it.isNotEmpty() }?.let { morphOption = it }
             }
           }
         } else if (event == XmlPullParser.END_TAG && parser.depth == startDepth) {
@@ -142,10 +181,14 @@ object PptxTimingParser {
       dir = dir,
       orient = orient,
       inOut = inOut,
+      thruBlk = thruBlk,
+      spokes = spokes,
+      morphOption = morphOption,
       durationMs = durationMs,
       advClick = advClick,
       advTmMs = advTmMs,
       soundMediaFileName = soundFile,
+      soundPreset = soundPreset,
     )
   }
 
@@ -162,9 +205,10 @@ object PptxTimingParser {
     parser: XmlPullParser,
     rels: Map<String, String>,
     mediaMap: Map<String, String>,
-  ): String? {
+  ): Pair<String?, String?> {
     val startDepth = parser.depth
-    var found: String? = null
+    var foundFile: String? = null
+    var foundPreset: String? = null
     runCatching {
       var event = parser.next()
       while (event != XmlPullParser.END_DOCUMENT) {
@@ -172,7 +216,11 @@ object PptxTimingParser {
           val rId = attrValue(parser, "embed") ?: attrValue(parser, "link")
           val target = rId?.let { rels[it] }
           if (!target.isNullOrBlank()) {
-            found = mediaMap[target.lowercase(Locale.US)]
+            foundFile = mediaMap[target.lowercase(Locale.US)]
+          }
+          val sndName = attrValue(parser, "name").orEmpty()
+          if (sndName.isNotBlank()) {
+            foundPreset = mapBuiltInSoundNameToPreset(sndName)
           }
         } else if (event == XmlPullParser.END_TAG && parser.depth == startDepth) {
           break
@@ -180,7 +228,29 @@ object PptxTimingParser {
         event = parser.next()
       }
     }
-    return found
+    return foundFile to foundPreset
+  }
+
+  fun mapBuiltInSoundNameToPreset(rawName: String): String? {
+    val n = rawName.lowercase(Locale.US)
+    return when {
+      n.contains("applause") || n.contains("vỗ tay") -> "applause"
+      n.contains("arrow") || n.contains("mũi tên") -> "arrow"
+      n.contains("breeze") || n.contains("gió nhẹ") -> "breeze"
+      n.contains("camera") || n.contains("máy ảnh") -> "camera"
+      n.contains("cash") || n.contains("tính tiền") -> "cash"
+      n.contains("chime") || n.contains("chuông") -> "chime"
+      n.contains("click") || n.contains("nhấp") -> "click"
+      n.contains("coin") || n.contains("đồng xu") -> "coin"
+      n.contains("drum") || n.contains("trống") -> "drumroll"
+      n.contains("explo") || n.contains("nổ") -> "explosion"
+      n.contains("laser") -> "laser"
+      n.contains("push") || n.contains("đẩy") -> "push"
+      n.contains("type") || n.contains("đánh chữ") -> "typewriter"
+      n.contains("whoosh") || n.contains("lướt") -> "whoosh"
+      n.contains("wind") || n.contains("gió") -> "wind"
+      else -> null
+    }
   }
 
   // ===== <p:timing> INTERMEDIATE TREE & COMPILER =====
@@ -191,12 +261,22 @@ object PptxTimingParser {
     var presetClass: String? = null, // entr, emph, exit, path, mediacall
     var presetId: Int? = null,
     var presetSubtype: Int? = null,
+    var filterName: String? = null,
+    var filterTransition: String? = null,
     var durMs: Int? = null,
     var delayMs: Int = 0,
     var repeatCount: String = "1",
+    var repeatUntilNextClick: Boolean = false,
     var autoRev: Boolean = false,
     var accel: Float = 0f,
     var decel: Float = 0f,
+    var bounceEnd: Float = 0f,
+    var iterateType: String? = null, // wd, lt
+    var iterateDelayPct: Float = 0f,
+    var iterateDelayAbsMs: Int? = null,
+    var afterEffectFlag: Boolean = false,
+    var afterEffectMode: String? = null,
+    var afterEffectColorHex: String? = null,
     var targetSpid: String? = null,
     var paraStart: Int? = null,
     var paraEnd: Int? = null,
@@ -205,10 +285,14 @@ object PptxTimingParser {
     var scaleByY: Float? = null,
     var rotByDeg: Float? = null,
     var colorToHex: String? = null,
+    var colorAttrName: String? = null,
     var motionPath: String? = null,
     var motionOrigin: String? = null,
+    var pathEditMode: String? = null,
+    var autoRotatePath: Boolean = false,
     var cmdAction: String? = null,
     var soundMediaFileName: String? = null,
+    var soundPreset: String? = null,
     val children: MutableList<TimingNode> = mutableListOf(),
   )
 
@@ -220,15 +304,26 @@ object PptxTimingParser {
   ): PptxSlideTimeline {
     val startDepth = parser.depth
     val rootNodes = mutableListOf<TimingNode>()
+    val buildAfterEffects = mutableMapOf<String, Pair<String, String?>>() // spid -> (mode, colorHex)
 
     runCatching {
       var event = parser.next()
       while (event != XmlPullParser.END_DOCUMENT) {
         if (event == XmlPullParser.START_TAG) {
           val tag = localName(parser.name)
-          if (tag == "par" || tag == "seq") {
-            runCatching {
-              rootNodes.add(parseTimingNode(parser, tag, rels, mediaMap, theme))
+          when (tag) {
+            "par", "seq" -> {
+              runCatching {
+                rootNodes.add(parseTimingNode(parser, tag, rels, mediaMap, theme))
+              }
+            }
+            "bldP" -> {
+              // Parse build list (<p:bldLst><p:bldP spid="..." .../></p:bldLst>) for dim/hide after-effects
+              val bSpid = attrValue(parser, "spid")
+              val hideAfter = attrValue(parser, "hideAfter")
+              if (!bSpid.isNullOrBlank() && (hideAfter == "1" || hideAfter.equals("true", true))) {
+                buildAfterEffects[bSpid] = "hide" to null
+              }
             }
           }
         } else if (event == XmlPullParser.END_TAG && parser.depth == startDepth) {
@@ -250,6 +345,7 @@ object PptxTimingParser {
             outAutoStart = autoStart,
             outSteps = mainSteps,
             allowLeadingAuto = true,
+            buildAfterEffects = buildAfterEffects,
           )
           return
         }
@@ -262,6 +358,7 @@ object PptxTimingParser {
               outAutoStart = null,
               outSteps = trigSteps,
               allowLeadingAuto = false,
+              buildAfterEffects = buildAfterEffects,
             )
             if (trigSteps.isNotEmpty()) {
               triggers.add(PptxTriggerSequence(triggerSpid = triggerSpid, steps = trigSteps))
@@ -294,11 +391,19 @@ object PptxTimingParser {
     val startDepth = parser.depth
     val node = TimingNode(tag = tag)
 
-    // Capture attributes directly on animMotion / cmd / animRot / etc.
     when (tag) {
+      "animEffect" -> {
+        node.filterName = attrValue(parser, "filter")?.trim()
+        node.filterTransition = attrValue(parser, "transition")?.trim()?.lowercase(Locale.US)
+      }
       "animMotion" -> {
         node.motionPath = attrValue(parser, "path")?.trim()
         node.motionOrigin = attrValue(parser, "origin")?.trim()
+        node.pathEditMode = attrValue(parser, "pathEditMode")?.trim()
+        val autoRotAttr = attrValue(parser, "autoRot")
+        if (autoRotAttr == "1" || autoRotAttr.equals("true", true)) {
+          node.autoRotatePath = true
+        }
       }
       "animRot" -> {
         attrInt(parser, "by")?.let { node.rotByDeg = it / 60000f }
@@ -315,8 +420,13 @@ object PptxTimingParser {
     }
 
     var inStCondLst = false
+    var inEndCondLst = false
     var inCondOnClick = false
     var inToColor = false
+    var inIterate = false
+    var inAfterEffect = false
+    var inAttrName = false
+    var inSetTo = false
 
     runCatching {
       var event = parser.next()
@@ -355,17 +465,46 @@ object PptxTimingParser {
                 }
                 attrInt(parser, "accel")?.let { node.accel = (it / 100000f).coerceIn(0f, 1f) }
                 attrInt(parser, "decel")?.let { node.decel = (it / 100000f).coerceIn(0f, 1f) }
+                attrInt(parser, "bounceEnd")?.let { node.bounceEnd = (it / 100000f).coerceIn(0f, 1f) }
+                if (attrValue(parser, "afterEffect") == "1" || attrValue(parser, "afterEffect").equals("true", true)) {
+                  node.afterEffectFlag = true
+                  inAfterEffect = true
+                }
+              }
+              "iterate" -> {
+                inIterate = true
+                val iterType = attrValue(parser, "type")?.lowercase(Locale.US)
+                if (iterType == "wd" || iterType == "lt") {
+                  node.iterateType = iterType
+                }
+              }
+              "tmPct" -> if (inIterate) {
+                attrInt(parser, "val")?.let { pct ->
+                  node.iterateDelayPct = (pct / 100000f).coerceIn(0.01f, 2.0f)
+                }
+              }
+              "tmAbs" -> if (inIterate) {
+                attrInt(parser, "val")?.takeIf { it > 0 }?.let { ms ->
+                  node.iterateDelayAbsMs = ms
+                }
               }
               "stCondLst" -> inStCondLst = true
-              "cond" -> if (inStCondLst) {
+              "endCondLst" -> inEndCondLst = true
+              "cond" -> {
                 val evt = attrValue(parser, "evt")
                 val d = attrValue(parser, "delay")
-                if (evt.equals("onClick", ignoreCase = true)) {
-                  inCondOnClick = true
-                }
-                if (d != null && !d.equals("indefinite", ignoreCase = true)) {
-                  d.toIntOrNull()?.takeIf { it > 0 }?.let { ms ->
-                    if (ms > node.delayMs) node.delayMs = ms
+                if (inStCondLst) {
+                  if (evt.equals("onClick", ignoreCase = true)) {
+                    inCondOnClick = true
+                  }
+                  if (d != null && !d.equals("indefinite", ignoreCase = true)) {
+                    d.toIntOrNull()?.takeIf { it > 0 }?.let { ms ->
+                      if (ms > node.delayMs) node.delayMs = ms
+                    }
+                  }
+                } else if (inEndCondLst) {
+                  if (evt.equals("onNext", ignoreCase = true) || evt.equals("onClick", ignoreCase = true)) {
+                    node.repeatUntilNextClick = true
                   }
                 }
               }
@@ -387,6 +526,9 @@ object PptxTimingParser {
                   node.paraEnd = end ?: st
                 }
               }
+              "attrName" -> {
+                inAttrName = true
+              }
               "by" -> {
                 if (tag == "animScale") {
                   attrInt(parser, "x")?.let { node.scaleByX = it / 100000f }
@@ -394,14 +536,40 @@ object PptxTimingParser {
                 }
               }
               "to" -> {
-                if (tag == "animClr") inToColor = true
+                if (tag == "animClr" || tag == "set" || inAfterEffect) {
+                  inToColor = true
+                  if (tag == "set") inSetTo = true
+                }
               }
-              "srgbClr" -> if (inToColor && node.colorToHex == null) {
-                sanitizeHex(attrValue(parser, "val"))?.let { node.colorToHex = it }
+              "strVal" -> if (inSetTo && node.afterEffectFlag) {
+                val v = attrValue(parser, "val").orEmpty().lowercase(Locale.US)
+                if (v == "hidden") {
+                  node.afterEffectMode = if (node.delayMs > 0 || node.triggerOnClickSpid != null) {
+                    "hideOnNextClick"
+                  } else {
+                    "hide"
+                  }
+                }
               }
-              "schemeClr" -> if (inToColor && node.colorToHex == null) {
+              "srgbClr" -> if (inToColor) {
+                sanitizeHex(attrValue(parser, "val"))?.let { hex ->
+                  if (node.afterEffectFlag) {
+                    node.afterEffectMode = "dim"
+                    node.afterEffectColorHex = hex
+                  } else if (node.colorToHex == null) {
+                    node.colorToHex = hex
+                  }
+                }
+              }
+              "schemeClr" -> if (inToColor) {
                 attrValue(parser, "val")?.let { slot ->
-                  node.colorToHex = theme.resolveSchemeColor(slot)
+                  val hex = theme.resolveSchemeColor(slot)
+                  if (node.afterEffectFlag) {
+                    node.afterEffectMode = "dim"
+                    node.afterEffectColorHex = hex
+                  } else if (node.colorToHex == null) {
+                    node.colorToHex = hex
+                  }
                 }
               }
               "snd" -> {
@@ -410,6 +578,18 @@ object PptxTimingParser {
                 if (!target.isNullOrBlank()) {
                   node.soundMediaFileName = mediaMap[target.lowercase(Locale.US)]
                 }
+                val sndName = attrValue(parser, "name").orEmpty()
+                if (sndName.isNotBlank() && node.soundPreset == null) {
+                  node.soundPreset = mapBuiltInSoundNameToPreset(sndName)
+                }
+              }
+            }
+          }
+          XmlPullParser.TEXT -> {
+            if (inAttrName) {
+              val attrText = parser.text?.trim().orEmpty()
+              if (attrText.isNotEmpty() && node.colorAttrName == null) {
+                node.colorAttrName = attrText
               }
             }
           }
@@ -420,8 +600,14 @@ object PptxTimingParser {
                 inStCondLst = false
                 inCondOnClick = false
               }
+              "endCondLst" -> inEndCondLst = false
               "cond" -> inCondOnClick = false
-              "to" -> inToColor = false
+              "iterate" -> inIterate = false
+              "attrName" -> inAttrName = false
+              "to" -> {
+                inToColor = false
+                inSetTo = false
+              }
             }
             if (parser.depth == startDepth) break
           }
@@ -449,19 +635,22 @@ object PptxTimingParser {
     outAutoStart: MutableList<PptxAnimEffect>?,
     outSteps: MutableList<PptxClickStep>,
     allowLeadingAuto: Boolean,
+    buildAfterEffects: Map<String, Pair<String, String?>>,
   ) {
-    // In OOXML, <p:seq nodeType="mainSeq"> has <p:par> click-step groups,
-    // which in turn contain <p:par> sub-groups holding actual effect <p:par> nodes (clickEffect/withEffect/afterEffect).
     for (groupNode in seqNode.children) {
       val collected = mutableListOf<PptxAnimEffect>()
-      collectEffectsFromSubtree(groupNode, inheritedDelayMs = groupNode.delayMs, out = collected)
+      collectEffectsFromSubtree(
+        node = groupNode,
+        inheritedDelayMs = groupNode.delayMs,
+        out = collected,
+        buildAfterEffects = buildAfterEffects,
+      )
       if (collected.isEmpty()) continue
 
       val startsOnClick = collected.first().triggerType == "click"
       if (allowLeadingAuto && outAutoStart != null && outSteps.isEmpty() && !startsOnClick) {
         outAutoStart.addAll(collected)
       } else if (!startsOnClick && outSteps.isNotEmpty()) {
-        // Attach trailing withEffect / afterEffect group to previous click step
         val prev = outSteps.removeAt(outSteps.lastIndex)
         outSteps.add(PptxClickStep(prev.effects + collected))
       } else {
@@ -474,6 +663,7 @@ object PptxTimingParser {
     node: TimingNode,
     inheritedDelayMs: Int,
     out: MutableList<PptxAnimEffect>,
+    buildAfterEffects: Map<String, Pair<String, String?>>,
   ) {
     val totalDelay = inheritedDelayMs + node.delayMs
     val isEffectContainer = node.presetClass != null ||
@@ -484,7 +674,7 @@ object PptxTimingParser {
       node.tag == "video"
 
     if (isEffectContainer) {
-      val compiled = compileEffectNode(node, totalDelay)
+      val compiled = compileEffectNode(node, totalDelay, buildAfterEffects)
       if (compiled != null) {
         out.add(compiled)
         return
@@ -492,28 +682,44 @@ object PptxTimingParser {
     }
 
     for (child in node.children) {
-      collectEffectsFromSubtree(child, totalDelay, out)
+      collectEffectsFromSubtree(child, totalDelay, out, buildAfterEffects)
     }
   }
 
-  private fun compileEffectNode(node: TimingNode, inheritedDelayMs: Int): PptxAnimEffect? {
-    // Gather all leaf details from this effect container and its descendants
+  private fun compileEffectNode(
+    node: TimingNode,
+    inheritedDelayMs: Int,
+    buildAfterEffects: Map<String, Pair<String, String?>>,
+  ): PptxAnimEffect? {
     var spid = node.targetSpid
     var paraStart = node.paraStart
     var paraEnd = node.paraEnd
     var durMs = node.durMs
     var repeatCount = node.repeatCount
+    var repeatUntilNext = node.repeatUntilNextClick
     var autoRev = node.autoRev
     var accel = node.accel
     var decel = node.decel
+    var bounceEnd = node.bounceEnd
+    var filterName = node.filterName
+    var filterTransition = node.filterTransition
+    var iterateType = node.iterateType
+    var iterateDelayPct = node.iterateDelayPct
+    var iterateDelayAbsMs = node.iterateDelayAbsMs
+    var afterEffectMode = node.afterEffectMode
+    var afterEffectColorHex = node.afterEffectColorHex
     var scaleByX = node.scaleByX
     var scaleByY = node.scaleByY
     var rotByDeg = node.rotByDeg
     var colorToHex = node.colorToHex
+    var colorAttrName = node.colorAttrName
     var motionPath = node.motionPath
     var motionOrigin = node.motionOrigin
+    var pathEditMode = node.pathEditMode
+    var autoRotatePath = node.autoRotatePath
     var mediaAction = node.cmdAction ?: if (node.tag == "audio" || node.tag == "video") "play" else null
     var soundFile = node.soundMediaFileName
+    var soundPreset = node.soundPreset
 
     fun inspect(cur: TimingNode) {
       if (spid == null && cur.targetSpid != null) spid = cur.targetSpid
@@ -525,40 +731,71 @@ object PptxTimingParser {
         durMs = cur.durMs
       }
       if (repeatCount == "1" && cur.repeatCount != "1") repeatCount = cur.repeatCount
+      if (!repeatUntilNext && cur.repeatUntilNextClick) repeatUntilNext = true
       if (!autoRev && cur.autoRev) autoRev = true
       if (accel == 0f && cur.accel > 0f) accel = cur.accel
       if (decel == 0f && cur.decel > 0f) decel = cur.decel
+      if (bounceEnd == 0f && cur.bounceEnd > 0f) bounceEnd = cur.bounceEnd
+      if (filterName == null && cur.filterName != null) {
+        filterName = cur.filterName
+        filterTransition = cur.filterTransition
+      }
+      if (iterateType == null && cur.iterateType != null) {
+        iterateType = cur.iterateType
+        iterateDelayPct = cur.iterateDelayPct
+        iterateDelayAbsMs = cur.iterateDelayAbsMs
+      }
+      if (afterEffectMode == null && cur.afterEffectMode != null) {
+        afterEffectMode = cur.afterEffectMode
+        afterEffectColorHex = cur.afterEffectColorHex
+      }
       if (scaleByX == null && cur.scaleByX != null) scaleByX = cur.scaleByX
       if (scaleByY == null && cur.scaleByY != null) scaleByY = cur.scaleByY
       if (rotByDeg == null && cur.rotByDeg != null) rotByDeg = cur.rotByDeg
-      if (colorToHex == null && cur.colorToHex != null) colorToHex = cur.colorToHex
+      if (colorToHex == null && cur.colorToHex != null) {
+        colorToHex = cur.colorToHex
+        colorAttrName = cur.colorAttrName ?: colorAttrName
+      }
+      if (colorAttrName == null && cur.colorAttrName != null) colorAttrName = cur.colorAttrName
       if (motionPath == null && cur.motionPath != null) {
         motionPath = cur.motionPath
         motionOrigin = cur.motionOrigin
+        pathEditMode = cur.pathEditMode
       }
+      if (!autoRotatePath && cur.autoRotatePath) autoRotatePath = true
       if (mediaAction == null && cur.cmdAction != null) mediaAction = cur.cmdAction
       if (mediaAction == null && (cur.tag == "audio" || cur.tag == "video")) mediaAction = "play"
       if (soundFile == null && cur.soundMediaFileName != null) soundFile = cur.soundMediaFileName
+      if (soundPreset == null && cur.soundPreset != null) soundPreset = cur.soundPreset
       for (c in cur.children) inspect(c)
     }
     inspect(node)
 
     val resolvedSpid = spid ?: return null
+    if (afterEffectMode == null) {
+      buildAfterEffects[resolvedSpid]?.let { (m, c) ->
+        afterEffectMode = m
+        afterEffectColorHex = c
+      }
+    }
+
     val resolvedClass = when {
       !node.presetClass.isNullOrBlank() -> node.presetClass!!
       motionPath != null -> "path"
       mediaAction != null -> "mediacall"
+      filterTransition == "out" -> "exit"
       scaleByX != null || scaleByY != null || rotByDeg != null || colorToHex != null -> "emph"
       else -> "entr"
     }
+    val resolvedPid = node.presetId ?: inferPresetIdFromFilter(filterName, resolvedClass)
     val triggerType = when (node.nodeType) {
       "withEffect" -> "with"
       "afterEffect" -> "after"
       else -> "click"
     }
+    val finalRepeat = if (repeatUntilNext && repeatCount == "indefinite") "untilNextClick" else repeatCount
     val defaultDur = when {
-      resolvedClass == "entr" && (node.presetId ?: 1) == 1 -> 10
-      resolvedClass == "exit" && (node.presetId ?: 1) == 1 -> 10
+      (resolvedClass == "entr" || resolvedClass == "exit") && resolvedPid == 1 && filterName.isNullOrBlank() -> 10
       resolvedClass == "path" -> 1500
       else -> 500
     }
@@ -568,24 +805,59 @@ object PptxTimingParser {
       paraStart = paraStart,
       paraEnd = paraEnd,
       presetClass = resolvedClass,
-      presetId = node.presetId ?: 1,
+      presetId = resolvedPid,
       presetSubtype = node.presetSubtype ?: 0,
+      filterName = filterName,
+      filterTransition = filterTransition,
       triggerType = triggerType,
       durMs = durMs ?: defaultDur,
       delayMs = inheritedDelayMs.coerceAtLeast(0),
-      repeatCount = repeatCount,
+      repeatCount = finalRepeat,
       autoRev = autoRev,
       accel = accel,
       decel = decel,
+      bounceEnd = bounceEnd,
+      iterateType = iterateType,
+      iterateDelayPct = iterateDelayPct,
+      iterateDelayAbsMs = iterateDelayAbsMs,
+      afterEffectMode = afterEffectMode,
+      afterEffectColorHex = afterEffectColorHex,
       scaleByX = scaleByX,
       scaleByY = scaleByY,
       rotByDeg = rotByDeg,
       colorToHex = colorToHex,
+      colorAttrName = colorAttrName,
       motionPath = motionPath,
       motionOrigin = motionOrigin,
+      pathEditMode = pathEditMode,
+      autoRotatePath = autoRotatePath,
       mediaAction = mediaAction,
       soundMediaFileName = soundFile,
+      soundPreset = soundPreset,
     )
+  }
+
+  fun inferPresetIdFromFilter(filter: String?, presetClass: String): Int {
+    val f = filter?.lowercase(Locale.US).orEmpty()
+    if (f.isEmpty()) return 1
+    return when {
+      f.startsWith("fade") -> 10
+      f.startsWith("wipe") -> 22
+      f.startsWith("barn") || f.startsWith("split") -> 16
+      f.startsWith("blinds") -> 3
+      f.startsWith("box") -> 4
+      f.startsWith("checker") -> 5
+      f.startsWith("circle") -> 6
+      f.startsWith("diamond") -> 8
+      f.startsWith("dissolve") -> 9
+      f.startsWith("plus") -> 13
+      f.startsWith("randombar") -> 14
+      f.startsWith("strips") -> 17
+      f.startsWith("wedge") -> 19
+      f.startsWith("wheel") -> 21
+      f.startsWith("slide") -> 2
+      else -> if (presetClass == "emph") 26 else 10
+    }
   }
 
   private fun localName(raw: String?): String = raw?.substringAfter(':') ?: ""

@@ -125,6 +125,7 @@ private class PptxJsBridge(
   private val onTapCenterCb: () -> Unit,
   private val onZoomChangedCb: (Float) -> Unit,
   private val onPlayEmbeddedVideoCb: (fileName: String, loop: Boolean, mute: Boolean) -> Unit = { _, _, _ -> },
+  private val onObjectSelectedCb: (spid: String) -> Unit = {},
 ) {
   private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -162,6 +163,11 @@ private class PptxJsBridge(
   fun onPlayEmbeddedVideo(fileName: String, loop: Boolean, mute: Boolean) {
     mainHandler.post { onPlayEmbeddedVideoCb(fileName, loop, mute) }
   }
+
+  @JavascriptInterface
+  fun onObjectSelected(spid: String) {
+    mainHandler.post { onObjectSelectedCb(spid) }
+  }
 }
 
 /**
@@ -179,6 +185,10 @@ fun PptxWebViewStage(
   stageBackgroundHex: String,
   transitionDirection: Int,
   resetZoomSignal: Int = 0,
+  selectedSpid: String? = null,
+  showAnimBadges: Boolean = false,
+  previewTransitionSignal: Int = 0,
+  previewAnimationsSignal: Int = 0,
   modifier: Modifier = Modifier,
   onSwipeNext: () -> Unit = {},
   onSwipePrev: () -> Unit = {},
@@ -186,6 +196,7 @@ fun PptxWebViewStage(
   onTapRight: () -> Unit = {},
   onTapCenter: () -> Unit = {},
   onZoomChanged: (Float) -> Unit = {},
+  onObjectSelected: (String) -> Unit = {},
 ) {
   val context = LocalContext.current
   val latestSwipeNext by rememberUpdatedState(onSwipeNext)
@@ -194,8 +205,10 @@ fun PptxWebViewStage(
   val latestTapRight by rememberUpdatedState(onTapRight)
   val latestTapCenter by rememberUpdatedState(onTapCenter)
   val latestZoomChanged by rememberUpdatedState(onZoomChanged)
+  val latestObjectSelected by rememberUpdatedState(onObjectSelected)
 
   val slide = deck.slides.getOrNull(slideIndex) ?: return
+  val prevSlide = if (slideIndex > 0) deck.slides.getOrNull(slideIndex - 1) else null
 
   var activeVideo by remember(deck.cacheDirPath, slideIndex) {
     mutableStateOf<ActiveEmbeddedVideo?>(null)
@@ -244,17 +257,29 @@ fun PptxWebViewStage(
     return
   }
 
-  val htmlContent = remember(deck, slideIndex, isSlideshow, stageBackgroundHex, transitionDirection) {
+  val htmlContent = remember(
+    deck,
+    slideIndex,
+    isSlideshow,
+    stageBackgroundHex,
+    transitionDirection,
+    selectedSpid,
+    showAnimBadges,
+  ) {
     PptxHtmlRenderer.renderSlideDocument(
       deck = deck,
       slide = slide,
       isSlideshow = isSlideshow,
       stageBackgroundHex = stageBackgroundHex,
       transitionDirection = transitionDirection,
+      selectedSpid = selectedSpid,
+      showAnimBadges = showAnimBadges,
+      prevSlideForPreview = prevSlide,
     )
   }
   val htmlRef = remember { AtomicReference(htmlContent) }
   htmlRef.set(htmlContent)
+  val pendingPreviewJsRef = remember { AtomicReference<String?>(null) }
 
   var webViewRef by remember { mutableStateOf<WebView?>(null) }
   var webViewInstanceKey by remember(deck.cacheDirPath) { mutableIntStateOf(0) }
@@ -266,6 +291,30 @@ fun PptxWebViewStage(
     if (resetZoomSignal > 0) {
       runCatching {
         webViewRef?.evaluateJavascript("window.resetSlideZoom && window.resetSlideZoom();", null)
+      }
+    }
+  }
+
+  LaunchedEffect(previewTransitionSignal) {
+    if (previewTransitionSignal > 0) {
+      val js = "window.previewCurrentTransition && window.previewCurrentTransition();"
+      pendingPreviewJsRef.set(js)
+      delay(120)
+      val pending = pendingPreviewJsRef.getAndSet(null)
+      if (pending != null) {
+        runCatching { webViewRef?.evaluateJavascript(pending, null) }
+      }
+    }
+  }
+
+  LaunchedEffect(previewAnimationsSignal) {
+    if (previewAnimationsSignal > 0) {
+      val js = "window.previewCurrentAnimations && window.previewCurrentAnimations();"
+      pendingPreviewJsRef.set(js)
+      delay(120)
+      val pending = pendingPreviewJsRef.getAndSet(null)
+      if (pending != null) {
+        runCatching { webViewRef?.evaluateJavascript(pending, null) }
       }
     }
   }
@@ -312,6 +361,7 @@ fun PptxWebViewStage(
               onTapCenterCb = { latestTapCenter() },
               onZoomChangedCb = { latestZoomChanged(it) },
               onPlayEmbeddedVideoCb = { name, loop, mute -> launchVideoFile(name, loop, mute) },
+              onObjectSelectedCb = { spid -> latestObjectSelected(spid) },
             ),
             "AndroidBridge",
           )
@@ -319,6 +369,14 @@ fun PptxWebViewStage(
           val cacheRoot = deck.cacheDirPath?.let { File(it).canonicalFile }
           webViewClient = object : WebViewClient() {
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean = true
+
+            override fun onPageFinished(view: WebView?, url: String?) {
+              super.onPageFinished(view, url)
+              val pending = pendingPreviewJsRef.getAndSet(null)
+              if (pending != null) {
+                runCatching { view?.evaluateJavascript(pending, null) }
+              }
+            }
 
             override fun shouldInterceptRequest(
               view: WebView?,

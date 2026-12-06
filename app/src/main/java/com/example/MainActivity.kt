@@ -408,6 +408,18 @@ class MainActivity : ComponentActivity() {
                 onExportPdf = { doc, deck -> viewModel.exportSlidesToPdf(doc, deck) },
                 onRename = { doc -> renameTarget = doc },
                 onShare = { doc -> shareDocument(doc) },
+                onSavePptxDeck = { doc, pcDeck, renameTo, onSaved ->
+                  viewModel.savePptxDeckDocument(doc, pcDeck, renameTo, onSaved)
+                },
+                onSavePptxAsUri = { uri, pcDeck ->
+                  viewModel.savePptxDeckToUri(uri, pcDeck)
+                },
+                onExportPptxDeckPdf = { doc, pcDeck ->
+                  viewModel.exportPptxDeckToPdf(doc, pcDeck)
+                },
+                onOpenLocalPptxUri = { uri ->
+                  viewModel.importLocalDocument(uri)
+                },
               )
             }
 

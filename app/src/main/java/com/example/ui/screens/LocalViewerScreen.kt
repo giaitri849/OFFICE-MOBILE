@@ -30,6 +30,7 @@ import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
 import androidx.compose.material.icons.automirrored.rounded.OpenInNew
+import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.PictureAsPdf
 import androidx.compose.material.icons.rounded.Share
@@ -119,6 +120,8 @@ fun LocalViewerScreen(
   var contentState by remember(docId) { mutableStateOf<LocalContentState>(LocalContentState.Loading) }
   var zoomScale by remember { mutableFloatStateOf(1.0f) }
   var pdfReaderMode by remember(docId) { mutableStateOf(PdfReaderMode.NORMAL) }
+  var showPdfTtsBar by remember(docId) { mutableStateOf(false) }
+  var pdfTtsToggleSignal by remember(docId) { mutableIntStateOf(0) }
 
   LaunchedEffect(docId) {
     val loaded = loadDocument(docId)
@@ -131,7 +134,7 @@ fun LocalViewerScreen(
   }
 
   val isPdfState = contentState is LocalContentState.PdfDocumentState
-  val maxZoomForContent = if (isPdfState) 5.0f else 2.0f
+  val maxZoomForContent = if (isPdfState) 4.0f else 2.0f
 
   Scaffold(
     topBar = {
@@ -180,6 +183,25 @@ fun LocalViewerScreen(
               Icon(Icons.Rounded.Share, contentDescription = stringResource(R.string.action_share))
             }
             if (isPdfState) {
+              IconButton(
+                onClick = {
+                  showPdfTtsBar = true
+                  pdfTtsToggleSignal += 1
+                },
+                modifier = Modifier
+                  .minimumInteractiveComponentSize()
+                  .testTag("pdf_tts_toolbar_button"),
+              ) {
+                Icon(
+                  imageVector = Icons.AutoMirrored.Rounded.VolumeUp,
+                  contentDescription = "Đọc văn bản PDF (Việt / Anh / Khmer)",
+                  tint = if (showPdfTtsBar) {
+                    MaterialTheme.colorScheme.primary
+                  } else {
+                    MaterialTheme.colorScheme.onSurfaceVariant
+                  },
+                )
+              }
               IconButton(
                 onClick = { pdfReaderMode = PdfReaderMode.NORMAL },
                 modifier = Modifier
@@ -239,6 +261,9 @@ fun LocalViewerScreen(
           pageSizes = currentState.pageSizes,
           readerMode = pdfReaderMode,
           onReaderModeChange = { pdfReaderMode = it },
+          showTtsBar = showPdfTtsBar,
+          onShowTtsBarChange = { showPdfTtsBar = it },
+          ttsToggleSignal = pdfTtsToggleSignal,
           modifier = Modifier
             .weight(1f)
             .fillMaxWidth(),

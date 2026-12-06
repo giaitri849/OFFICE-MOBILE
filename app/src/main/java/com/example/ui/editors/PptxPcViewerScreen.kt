@@ -1,8 +1,8 @@
 package com.example.ui.editors
 
-import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
@@ -22,14 +22,13 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyRow
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
-import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.ArrowBack
+import androidx.compose.material.icons.automirrored.rounded.FormatListBulleted
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowLeft
 import androidx.compose.material.icons.automirrored.rounded.KeyboardArrowRight
-import androidx.compose.material.icons.automirrored.rounded.Notes
+import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Edit
 import androidx.compose.material.icons.rounded.FitScreen
 import androidx.compose.material.icons.rounded.PlayArrow
@@ -41,6 +40,7 @@ import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.ModalBottomSheet
 import androidx.compose.material3.Scaffold
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
@@ -48,6 +48,7 @@ import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.material3.minimumInteractiveComponentSize
+import androidx.compose.material3.rememberModalBottomSheetState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -69,15 +70,17 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.example.data.model.OfficeDocument
 import com.example.data.util.PptxDeckDocument
+import com.example.data.util.PptxShapeElement
+import com.example.data.util.PptxSlidePage
 import com.example.ui.theme.SlideOrange
 import kotlin.math.roundToInt
 
 /**
- * PC-Layout PowerPoint Normal View:
- * - Main WebView stage preserving exact OOXML PC layout (16:9 / 4:3) with pinch-to-zoom & swipe
- * - Adaptive Thumbnail Strip: bottom horizontal strip in portrait, left vertical column in landscape
- * - Toggleable Speaker Notes pane below the slide
- * - One-tap "Trình chiếu" button to launch Fullscreen Landscape Slideshow Mode
+ * Clean, distraction-free PC-Layout PowerPoint Preview Mode (Read Mode):
+ * - Single clean TopAppBar ONLY:
+ *   Back arrow + File name & "Trang X / N" | Slide Outline (bullet list) | Edit (pencil) | Share | Trình chiếu
+ * - Zero ribbon bars, zero effect pills, zero animation order badges on slides in Preview Mode.
+ * - Adaptive Thumbnail Strip (bottom in portrait, left in landscape) + pinch-to-zoom & swipe stage.
  */
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
@@ -90,12 +93,12 @@ fun PptxPcNormalView(
   onSwitchToEditor: () -> Unit,
   onBack: () -> Unit,
   onShare: (OfficeDocument) -> Unit,
+  @Suppress("UNUSED_PARAMETER") onDeckUpdated: (PptxDeckDocument) -> Unit = {},
 ) {
   val totalSlides = deck.slides.size.coerceAtLeast(1)
   val safeIndex = selectedIndex.coerceIn(0, totalSlides - 1)
-  val currentSlide = deck.slides.getOrNull(safeIndex)
 
-  var showNotes by remember { mutableStateOf(false) }
+  var showOutlineSheet by remember { mutableStateOf(false) }
   var currentZoom by remember { mutableFloatStateOf(1f) }
   var resetZoomSignal by remember { mutableIntStateOf(0) }
   var transitionDir by remember { mutableIntStateOf(0) }
@@ -106,7 +109,6 @@ fun PptxPcNormalView(
     runCatching { thumbListState.animateScrollToItem(safeIndex) }
   }
 
-  val ratioLabel = if (deck.aspectRatio > 1.55f) "16:9" else "4:3"
   val stageBgColor = MaterialTheme.colorScheme.surfaceContainerLow
   val stageBgHex = remember(stageBgColor) {
     val rgb = stageBgColor.toArgb() and 0xFFFFFF
@@ -145,14 +147,14 @@ fun PptxPcNormalView(
         title = {
           Column {
             Text(
-              text = document?.title ?: "Powerpoint",
+              text = document?.title ?: "PowerPoint",
               style = MaterialTheme.typography.titleMedium,
               fontWeight = FontWeight.Bold,
               maxLines = 1,
               overflow = TextOverflow.Ellipsis,
             )
             Text(
-              text = "Trang ${safeIndex + 1} / $totalSlides • $ratioLabel • Chế độ PC",
+              text = "Trang ${safeIndex + 1} / $totalSlides",
               style = MaterialTheme.typography.labelSmall,
               color = MaterialTheme.colorScheme.onSurfaceVariant,
               maxLines = 1,
@@ -161,18 +163,18 @@ fun PptxPcNormalView(
           }
         },
         actions = {
-          // Speaker Notes toggle
+          // 1. Bullet-list icon: Slide Outline / Quick Jump list
           IconButton(
-            onClick = { showNotes = !showNotes },
-            modifier = Modifier.minimumInteractiveComponentSize().testTag("pptx_toggle_notes_btn"),
+            onClick = { showOutlineSheet = true },
+            modifier = Modifier.minimumInteractiveComponentSize().testTag("pptx_outline_btn"),
           ) {
             Icon(
-              imageVector = Icons.AutoMirrored.Rounded.Notes,
-              contentDescription = "Bật/tắt ghi chú diễn giả",
-              tint = if (showNotes) SlideOrange else MaterialTheme.colorScheme.onSurfaceVariant,
+              imageVector = Icons.AutoMirrored.Rounded.FormatListBulleted,
+              contentDescription = "Danh sách trang chiếu",
+              tint = if (showOutlineSheet) SlideOrange else MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
-          // Optional Editor toggle
+          // 2. Edit (pencil) button -> opens full PC 8-Tab Ribbon PowerPoint Editor
           IconButton(
             onClick = onSwitchToEditor,
             modifier = Modifier.minimumInteractiveComponentSize().testTag("pptx_edit_mode_btn"),
@@ -183,7 +185,7 @@ fun PptxPcNormalView(
               tint = MaterialTheme.colorScheme.onSurfaceVariant,
             )
           }
-          // Share
+          // 3. Share button
           document?.let { doc ->
             IconButton(
               onClick = { onShare(doc) },
@@ -196,7 +198,7 @@ fun PptxPcNormalView(
               )
             }
           }
-          // Primary "Trình chiếu" button
+          // 4. Primary "Trình chiếu" button
           Button(
             onClick = onStartSlideshow,
             colors = ButtonDefaults.buttonColors(
@@ -231,7 +233,7 @@ fun PptxPcNormalView(
       val latestGoPrev by rememberUpdatedState(::goPrev)
       val latestGoNext by rememberUpdatedState(::goNext)
 
-      // Preserve the exact same WebView instance when rotating between portrait & landscape
+      // Preserve WebView instance smoothly across orientation changes
       val sharedStage = remember {
         movableContentOf<Modifier> { stageMod ->
           SlideMainStageArea(
@@ -252,13 +254,12 @@ fun PptxPcNormalView(
       }
 
       if (isLandscape) {
-        // Landscape layout: Left vertical Thumbnail Strip | Right Main Stage + Notes
         Row(modifier = Modifier.fillMaxSize()) {
           Surface(
             color = MaterialTheme.colorScheme.surface,
             tonalElevation = 1.dp,
             modifier = Modifier
-              .width(156.dp)
+              .width(148.dp)
               .fillMaxHeight(),
           ) {
             LazyColumn(
@@ -287,26 +288,11 @@ fun PptxPcNormalView(
           }
 
           VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-
-          Column(modifier = Modifier.weight(1f).fillMaxHeight()) {
-            sharedStage(Modifier.weight(1f).fillMaxWidth())
-            SpeakerNotesPanel(
-              visible = showNotes,
-              notes = currentSlide?.speakerNotes.orEmpty(),
-              slideNumber = safeIndex + 1,
-            )
-          }
+          sharedStage(Modifier.weight(1f).fillMaxHeight())
         }
       } else {
-        // Portrait layout: Top Main Stage -> Speaker Notes -> Bottom horizontal Thumbnail Strip
         Column(modifier = Modifier.fillMaxSize()) {
           sharedStage(Modifier.weight(1f).fillMaxWidth())
-
-          SpeakerNotesPanel(
-            visible = showNotes,
-            notes = currentSlide?.speakerNotes.orEmpty(),
-            slideNumber = safeIndex + 1,
-          )
 
           HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
@@ -344,6 +330,129 @@ fun PptxPcNormalView(
       }
     }
   }
+
+  // Slide Outline / Quick Jump Bottom Sheet opened from the bullet-list TopAppBar button
+  if (showOutlineSheet) {
+    val sheetState = rememberModalBottomSheetState(skipPartiallyExpanded = true)
+    ModalBottomSheet(
+      onDismissRequest = { showOutlineSheet = false },
+      sheetState = sheetState,
+      containerColor = MaterialTheme.colorScheme.surface,
+    ) {
+      Column(
+        modifier = Modifier
+          .fillMaxWidth()
+          .navigationBarsPadding()
+          .padding(horizontal = 16.dp)
+          .padding(bottom = 16.dp),
+      ) {
+        Row(
+          modifier = Modifier.fillMaxWidth(),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Text(
+            text = "Mục lục trang chiếu ($totalSlides trang)",
+            style = MaterialTheme.typography.titleMedium,
+            fontWeight = FontWeight.Bold,
+            modifier = Modifier.weight(1f),
+          )
+          IconButton(
+            onClick = { showOutlineSheet = false },
+            modifier = Modifier.minimumInteractiveComponentSize(),
+          ) {
+            Icon(Icons.Rounded.Close, contentDescription = "Đóng mục lục")
+          }
+        }
+        Spacer(modifier = Modifier.height(8.dp))
+        LazyColumn(
+          verticalArrangement = Arrangement.spacedBy(8.dp),
+          contentPadding = PaddingValues(bottom = 12.dp),
+          modifier = Modifier
+            .fillMaxWidth()
+            .height(380.dp)
+            .testTag("pptx_outline_list"),
+        ) {
+          itemsIndexed(deck.slides, key = { idx, s -> "outline_${idx}_${s.slideNumber}" }) { idx, slide ->
+            val isCurrent = idx == safeIndex
+            val titleSnippet = remember(slide) { extractSlideOutlineTitle(slide, idx) }
+            Surface(
+              shape = RoundedCornerShape(12.dp),
+              color = if (isCurrent) SlideOrange.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceContainerLow,
+              border = BorderStroke(
+                width = if (isCurrent) 1.5.dp else 1.dp,
+                color = if (isCurrent) SlideOrange else MaterialTheme.colorScheme.outlineVariant,
+              ),
+              modifier = Modifier
+                .fillMaxWidth()
+                .clickable {
+                  transitionDir = if (idx >= safeIndex) 1 else -1
+                  onSelectSlide(idx)
+                  showOutlineSheet = false
+                },
+            ) {
+              Row(
+                modifier = Modifier
+                  .fillMaxWidth()
+                  .padding(10.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp),
+              ) {
+                PptxSlideThumbnailCard(
+                  deck = deck,
+                  slide = slide,
+                  index = idx,
+                  isSelected = isCurrent,
+                  onClick = {
+                    transitionDir = if (idx >= safeIndex) 1 else -1
+                    onSelectSlide(idx)
+                    showOutlineSheet = false
+                  },
+                  modifier = Modifier.height(54.dp),
+                )
+                Column(modifier = Modifier.weight(1f)) {
+                  Text(
+                    text = "Trang ${idx + 1}",
+                    style = MaterialTheme.typography.labelMedium,
+                    fontWeight = FontWeight.Bold,
+                    color = if (isCurrent) SlideOrange else MaterialTheme.colorScheme.onSurfaceVariant,
+                  )
+                  Text(
+                    text = titleSnippet,
+                    style = MaterialTheme.typography.bodyMedium,
+                    fontWeight = if (isCurrent) FontWeight.SemiBold else FontWeight.Normal,
+                    maxLines = 2,
+                    overflow = TextOverflow.Ellipsis,
+                  )
+                  if (slide.speakerNotes.isNotBlank()) {
+                    Text(
+                      text = "Ghi chú: ${slide.speakerNotes.trim()}",
+                      style = MaterialTheme.typography.labelSmall,
+                      color = MaterialTheme.colorScheme.onSurfaceVariant,
+                      maxLines = 1,
+                      overflow = TextOverflow.Ellipsis,
+                    )
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+
+private fun extractSlideOutlineTitle(slide: PptxSlidePage, index: Int): String {
+  for (el in slide.elements) {
+    if (el is PptxShapeElement) {
+      val text = el.paragraphs
+        .asSequence()
+        .map { p -> p.runs.joinToString("") { it.text }.trim() }
+        .firstOrNull { it.isNotBlank() }
+      if (!text.isNullOrBlank()) return text
+    }
+  }
+  return "Trang chiếu ${index + 1}"
 }
 
 @Composable
@@ -364,6 +473,7 @@ private fun SlideMainStageArea(
   Box(
     modifier = modifier.background(MaterialTheme.colorScheme.surfaceContainerLow),
   ) {
+    // Preview mode explicitly keeps selectedSpid = null and showAnimBadges = false
     PptxWebViewStage(
       deck = deck,
       slideIndex = safeIndex,
@@ -371,6 +481,8 @@ private fun SlideMainStageArea(
       stageBackgroundHex = stageBgHex,
       transitionDirection = transitionDir,
       resetZoomSignal = resetZoomSignal,
+      selectedSpid = null,
+      showAnimBadges = false,
       onSwipeNext = onNext,
       onSwipePrev = onPrev,
       onZoomChanged = onZoomChanged,
@@ -446,43 +558,6 @@ private fun SlideMainStageArea(
             )
           }
         }
-      }
-    }
-  }
-}
-
-@Composable
-private fun SpeakerNotesPanel(
-  visible: Boolean,
-  notes: String,
-  slideNumber: Int,
-) {
-  AnimatedVisibility(visible = visible) {
-    Surface(
-      color = MaterialTheme.colorScheme.surfaceContainer,
-      modifier = Modifier.fillMaxWidth(),
-    ) {
-      Column(
-        modifier = Modifier
-          .fillMaxWidth()
-          .padding(horizontal = 14.dp, vertical = 10.dp),
-      ) {
-        Text(
-          text = "Ghi chú diễn giả — Trang $slideNumber",
-          style = MaterialTheme.typography.labelMedium,
-          fontWeight = FontWeight.Bold,
-          color = SlideOrange,
-        )
-        Spacer(modifier = Modifier.height(4.dp))
-        Text(
-          text = notes.ifBlank { "Trang chiếu này không có ghi chú diễn giả." },
-          style = MaterialTheme.typography.bodySmall,
-          color = if (notes.isBlank()) MaterialTheme.colorScheme.onSurfaceVariant else MaterialTheme.colorScheme.onSurface,
-          modifier = Modifier
-            .fillMaxWidth()
-            .height(72.dp)
-            .verticalScroll(rememberScrollState()),
-        )
       }
     }
   }

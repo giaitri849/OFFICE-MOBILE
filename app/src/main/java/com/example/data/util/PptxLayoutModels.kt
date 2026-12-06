@@ -16,7 +16,11 @@ object EmuMetrics {
 
   const val DEFAULT_WIDTH_16_9_EMU: Long = 12192000L // 13.333 in -> 1280px
   const val DEFAULT_HEIGHT_16_9_EMU: Long = 6858000L // 7.5 in -> 720px
+  const val DEFAULT_WIDTH_4_3_EMU: Long = 9144000L // 10.0 in -> 960px
+  const val DEFAULT_HEIGHT_4_3_EMU: Long = 6858000L // 7.5 in -> 720px
 
+  fun pxToEmu(px: Double): Long = (px * EMU_PER_PX).roundToInt().toLong()
+  fun ptToEmu(pt: Float): Long = (pt.toDouble() * EMU_PER_PT).roundToInt().toLong()
   fun emuToPx(emu: Long): Double = emu.toDouble() / EMU_PER_PX
   fun emuToPt(emu: Long): Float = (emu.toDouble() / EMU_PER_PT).toFloat()
   fun ptToPx(pt: Float): Double = pt.toDouble() * (96.0 / 72.0)
@@ -26,6 +30,7 @@ object EmuMetrics {
   }
 }
 
+@Keep
 data class PptxThemePalette(
   val schemeColors: Map<String, String> = defaultSchemeColors(),
   val colorMap: Map<String, String> = defaultColorMap(),
@@ -85,34 +90,38 @@ data class PptxThemePalette(
   }
 }
 
+@Keep
 data class PptxGradientStop(
   val positionPercent: Float,
   val hexColor: String,
   val alpha: Float = 1f,
 )
 
+@Keep
 sealed interface PptxFill {
-  data object None : PptxFill
-  data class Solid(val hexColor: String, val alpha: Float = 1f) : PptxFill
-  data class Gradient(
+  @Keep data object None : PptxFill
+  @Keep data class Solid(val hexColor: String, val alpha: Float = 1f) : PptxFill
+  @Keep data class Gradient(
     val stops: List<PptxGradientStop>,
     val angleDeg: Float = 135f,
   ) : PptxFill
-  data class Image(val mediaFileName: String) : PptxFill
+  @Keep data class Image(val mediaFileName: String) : PptxFill
 }
 
+@Keep
 sealed interface PptxBackground {
-  data class Solid(val hexColor: String) : PptxBackground
-  data class Gradient(
+  @Keep data class Solid(val hexColor: String) : PptxBackground
+  @Keep data class Gradient(
     val stops: List<PptxGradientStop>,
     val angleDeg: Float = 135f,
   ) : PptxBackground
-  data class Image(
+  @Keep data class Image(
     val mediaFileName: String,
     val fallbackHex: String = "#FFFFFF",
   ) : PptxBackground
 }
 
+@Keep
 data class PptxInsets(
   val leftPt: Float = 7.2f,
   val topPt: Float = 3.6f,
@@ -120,6 +129,16 @@ data class PptxInsets(
   val bottomPt: Float = 3.6f,
 )
 
+@Keep
+data class PptxChartData(
+  val chartType: String = "column", // column, bar, line, pie
+  val title: String = "Biểu đồ doanh số",
+  val categories: List<String> = listOf("Quý 1", "Quý 2", "Quý 3", "Quý 4"),
+  val values: List<Float> = listOf(42f, 68f, 55f, 84f),
+  val seriesColorHex: String = "#2563EB",
+)
+
+@Keep
 data class PptxTextRun(
   val text: String,
   val fontSizePt: Float = 18f,
@@ -132,8 +151,11 @@ data class PptxTextRun(
   val fontFamily: String? = null,
   val isLineBreak: Boolean = false,
   val hyperlink: PptxHyperlinkAction? = null,
+  val highlightColorHex: String? = null,
+  val hasShadow: Boolean = false,
 )
 
+@Keep
 data class PptxParagraph(
   val runs: List<PptxTextRun> = emptyList(),
   val alignment: String = "left", // left, center, right, justify
@@ -148,6 +170,7 @@ data class PptxParagraph(
   val lineSpacingPercent: Float? = null,
 )
 
+@Keep
 sealed interface PptxElement {
   val spid: String
   val name: String
@@ -161,6 +184,7 @@ sealed interface PptxElement {
   val flipV: Boolean
 }
 
+@Keep
 data class PptxShapeElement(
   override val spid: String = "",
   override val name: String = "",
@@ -186,6 +210,8 @@ data class PptxShapeElement(
   val verticalAlign: String = "top", // top, middle, bottom
   val insets: PptxInsets = PptxInsets(),
   val wordWrap: Boolean = true,
+  val hasShadow: Boolean = false,
+  val chartData: PptxChartData? = null,
 ) : PptxElement
 
 @Keep
@@ -215,12 +241,14 @@ data class PptxImageElement(
   val mute: Boolean = false,
 ) : PptxElement
 
+@Keep
 data class PptxCellBorder(
   val colorHex: String,
   val widthPt: Float = 0.75f,
   val dash: String? = null,
 )
 
+@Keep
 data class PptxTableCell(
   val gridSpan: Int = 1,
   val rowSpan: Int = 1,
@@ -237,11 +265,13 @@ data class PptxTableCell(
   val insets: PptxInsets = PptxInsets(5f, 3f, 5f, 3f),
 )
 
+@Keep
 data class PptxTableRow(
   val heightEmu: Long = 370840L,
   val cells: List<PptxTableCell> = emptyList(),
 )
 
+@Keep
 data class PptxTableElement(
   override val spid: String = "",
   override val name: String = "",
@@ -269,6 +299,11 @@ data class PptxSlidePage(
   val transitionDurationMs: Int = 400,
   val transition: PptxTransitionSpec = PptxTransitionSpec(),
   val timeline: PptxSlideTimeline = PptxSlideTimeline(),
+  val isHidden: Boolean = false,
+  val headerText: String = "",
+  val footerText: String = "",
+  val showSlideNumber: Boolean = false,
+  val layoutId: String = "title_and_content",
 )
 
 @Keep
@@ -279,6 +314,10 @@ data class PptxDeckDocument(
   val theme: PptxThemePalette = PptxThemePalette(),
   val cacheDirPath: String? = null,
   val isLegacyPpt: Boolean = false,
+  val loopSlideshow: Boolean = false,
+  val useTimings: Boolean = true,
+  val themeId: String = "office_standard",
+  val variantIndex: Int = 0,
 ) {
   val aspectRatio: Float
     get() = if (slideHeightEmu > 0L) {

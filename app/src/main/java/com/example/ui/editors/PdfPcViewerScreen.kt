@@ -18,6 +18,7 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
+import androidx.compose.foundation.clickable
 import androidx.compose.foundation.gestures.awaitEachGesture
 import androidx.compose.foundation.gestures.awaitFirstDown
 import androidx.compose.foundation.gestures.calculateCentroidSize
@@ -38,14 +39,16 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.requiredWidth
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.Close
+import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -68,6 +71,7 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clipToBounds
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.asImageBitmap
@@ -85,6 +89,8 @@ import com.example.data.util.PdfDocumentReflowAnalysis
 import com.example.data.util.PdfHighDpiSession
 import com.example.data.util.PdfReadingTheme
 import com.example.data.util.PdfReflowAnalyzer
+import com.example.data.util.rememberMultiLanguageTtsManager
+import com.example.ui.components.MultiLanguageTtsBar
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
 import java.io.File
@@ -95,6 +101,44 @@ import kotlin.math.roundToInt
 enum class PdfReaderMode(val labelVi: String) {
   NORMAL("Đọc bình thường"),
   FIT_SCREEN("Khớp màn hình"),
+}
+
+@Keep
+object PdfZoomMath {
+  val ZOOM_PRESET_PERCENTS = listOf(100, 125, 150, 175, 200, 250, 300, 350, 400)
+
+  fun clampZoomScale(scale: Float): Float = scale.coerceIn(1.0f, 4.0f)
+
+  fun computeRenderedWidth(viewportWidth: Float, zoomPercent: Int): Float {
+    val clampedPct = zoomPercent.coerceIn(100, 400)
+    return viewportWidth * (clampedPct / 100f)
+  }
+
+  fun computeRenderedWidthFromScale(viewportWidth: Float, zoomScale: Float): Float {
+    return viewportWidth * clampZoomScale(zoomScale)
+  }
+
+  /**
+   * For a page of width [renderedWidth] centered inside a viewport of width [viewportWidth],
+   * returns the maximum horizontal offset in either direction so the user can pan from the exact
+   * left edge (+maxPan) to the exact right edge (-maxPan) without drifting into empty space.
+   */
+  fun computeMaxHorizontalPan(viewportWidth: Float, renderedWidth: Float): Float {
+    return ((renderedWidth - viewportWidth) / 2f).coerceAtLeast(0f)
+  }
+
+  fun clampHorizontalPan(panOffsetX: Float, viewportWidth: Float, renderedWidth: Float): Float {
+    val maxPan = computeMaxHorizontalPan(viewportWidth, renderedWidth)
+    return panOffsetX.coerceIn(-maxPan, maxPan)
+  }
+
+  fun stepZoomPercent(currentPercent: Int, zoomIn: Boolean): Int {
+    return if (zoomIn) {
+      ZOOM_PRESET_PERCENTS.firstOrNull { it > currentPercent + 2 } ?: 400
+    } else {
+      ZOOM_PRESET_PERCENTS.lastOrNull { it < currentPercent - 2 } ?: 100
+    }
+  }
 }
 
 private const val PDF_PREFS_NAME = "edu_office_pdf_reader_prefs"
@@ -118,12 +162,12 @@ private class PdfReflowJsBridge(
 }
 
 /**
- * Custom WebView that strictly respects the 32dp left/right Android System Back Gesture zones.
- * Never calls setSystemGestureExclusionRects and never intercepts touches starting within 32dp of edges.
+ * Custom WebView that strictly respects the 30dp-32dp left/right Android System Back Gesture zones.
+ * Never calls setSystemGestureExclusionRects and never intercepts touches starting within 30dp of edges.
  */
 @Keep
 private class EdgeGuardedPdfWebView(context: Context) : WebView(context) {
-  private val edgeGuardPx: Float = 32f * context.resources.displayMetrics.density
+  private val edgeGuardPx: Float = 30f * context.resources.displayMetrics.density
   private var downInEdgeZone: Boolean = false
 
   override fun onInterceptTouchEvent(ev: MotionEvent?): Boolean {
@@ -165,6 +209,9 @@ fun PdfPcViewerStage(
   pageSizes: List<Pair<Int, Int>>,
   readerMode: PdfReaderMode = PdfReaderMode.NORMAL,
   onReaderModeChange: (PdfReaderMode) -> Unit = {},
+  showTtsBar: Boolean = false,
+  onShowTtsBarChange: (Boolean) -> Unit = {},
+  ttsToggleSignal: Int = 0,
   modifier: Modifier = Modifier,
 ) {
   val context = LocalContext.current
@@ -195,14 +242,103 @@ fun PdfPcViewerStage(
   var isAnalyzingReflow by remember(file.absolutePath) { mutableStateOf(false) }
   var webViewRef by remember { mutableStateOf<WebView?>(null) }
 
+  // Multi-Language TTS (Auto / Vietnamese / English / Khmer) shared across Normal & Fit-to-Screen modes
+  val ttsManager = rememberMultiLanguageTtsManager()
+  val extractedPageTextCache = remember(file.absolutePath) {
+    mutableStateMapOf<Int, String>()
+  }
+  var ttsReadingPageIndex by remember(docId) { mutableIntStateOf(savedLastPage) }
+
+  val listState = rememberLazyListState(initialFirstVisibleItemIndex = savedLastPage)
+
+  suspend fun getOrExtractPageText(pageIdx: Int): String {
+    extractedPageTextCache[pageIdx]?.let { return it }
+    val fromReflow = reflowAnalysis?.pages?.getOrNull(pageIdx)?.plainText?.trim()
+    if (!fromReflow.isNullOrEmpty()) {
+      extractedPageTextCache[pageIdx] = fromReflow
+      return fromReflow
+    }
+    val extracted = PdfReflowAnalyzer.extractPageTextForTts(file, pageIdx).trim()
+    extractedPageTextCache[pageIdx] = extracted
+    return extracted
+  }
+
+  fun syncScrollToPage(targetPageIdx: Int) {
+    val safePage = targetPageIdx.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+    currentPageIndex = safePage
+    prefs.edit().putInt("last_page_$docId", safePage).apply()
+    if (readerMode == PdfReaderMode.NORMAL) {
+      scope.launch {
+        runCatching { listState.scrollToItem(safePage) }
+      }
+    } else {
+      webViewRef?.evaluateJavascript("jumpToPage(${safePage + 1});", null)
+    }
+  }
+
+  fun startReadingFromPage(startPageIdx: Int) {
+    scope.launch {
+      var candidatePage = startPageIdx.coerceIn(0, (totalPages - 1).coerceAtLeast(0))
+      var foundText = ""
+      while (candidatePage < totalPages) {
+        val text = getOrExtractPageText(candidatePage)
+        if (text.isNotBlank()) {
+          foundText = text
+          break
+        } else {
+          Toast.makeText(
+            context,
+            "Trang ${candidatePage + 1} là ảnh quét không có lớp văn bản để đọc",
+            Toast.LENGTH_SHORT,
+          ).show()
+          candidatePage += 1
+        }
+      }
+
+      if (foundText.isBlank()) {
+        ttsManager.stop()
+        return@launch
+      }
+
+      ttsReadingPageIndex = candidatePage
+      if (candidatePage != currentPageIndex) {
+        syncScrollToPage(candidatePage)
+      }
+
+      ttsManager.playText(
+        rawText = foundText,
+        startImmediately = true,
+        onFinishedAllChunks = {
+          if (candidatePage + 1 < totalPages) {
+            startReadingFromPage(candidatePage + 1)
+          }
+        },
+      )
+    }
+  }
+
+  // Respond to Speaker button click on the PDF TopAppBar
+  var handledTtsSignal by remember { mutableIntStateOf(0) }
+  LaunchedEffect(ttsToggleSignal) {
+    if (ttsToggleSignal > handledTtsSignal) {
+      handledTtsSignal = ttsToggleSignal
+      onShowTtsBarChange(true)
+      if (ttsManager.isSpeaking) {
+        ttsManager.pause()
+      } else if (ttsManager.isPaused) {
+        ttsManager.resume()
+      } else {
+        startReadingFromPage(currentPageIndex)
+      }
+    }
+  }
+
   val latestOnZoomChanged by rememberUpdatedState<(Int) -> Unit> { pct ->
     reflowFontScale = pct.coerceIn(80, 220)
   }
   val latestOnZoomGestureState by rememberUpdatedState<(Boolean) -> Unit> { active ->
     isZooming = active
   }
-
-  val listState = rememberLazyListState(initialFirstVisibleItemIndex = savedLastPage)
 
   // Track visible page in Normal Mode and persist last read page
   val visiblePageFromList by remember {
@@ -230,14 +366,19 @@ fun PdfPcViewerStage(
       panOffsetX = 0f
     }
     delay(150)
-    settledZoomScale = ((zoomScale * 4f).roundToInt() / 4f).coerceIn(1.0f, 5.0f)
+    settledZoomScale = ((zoomScale * 4f).roundToInt() / 4f).coerceIn(1.0f, 4.0f)
   }
 
-  // Analyze PDF in background for Fit-to-Screen mode
+  // Analyze PDF in background for Fit-to-Screen mode & cache extracted page texts
   LaunchedEffect(file.absolutePath) {
     isAnalyzingReflow = true
     val analysis = PdfReflowAnalyzer.analyzeDocument(file, maxPages = totalPages)
     reflowAnalysis = analysis
+    analysis.pages.forEach { pageRes ->
+      if (pageRes.plainText.isNotBlank()) {
+        extractedPageTextCache[pageRes.pageIndex] = pageRes.plainText.trim()
+      }
+    }
     isAnalyzingReflow = false
   }
 
@@ -255,6 +396,7 @@ fun PdfPcViewerStage(
   val highDpiSession = remember(file.absolutePath) { PdfHighDpiSession(file) }
   DisposableEffect(file.absolutePath) {
     onDispose {
+      ttsManager.shutdown()
       highDpiSession.close()
     }
   }
@@ -262,6 +404,53 @@ fun PdfPcViewerStage(
   val stageBgColor = Color(0xFFE2E8F0)
 
   Column(modifier = modifier.fillMaxSize()) {
+    // Shared Multi-Language TTS Control Bar (works in both Normal Mode & Fit-to-Screen Mode)
+    AnimatedVisibility(visible = showTtsBar || ttsManager.isSpeaking || ttsManager.isPaused) {
+      MultiLanguageTtsBar(
+        ttsManager = ttsManager,
+        statusLabel = "Trang ${(if (ttsManager.isSpeaking || ttsManager.isPaused) ttsReadingPageIndex else currentPageIndex) + 1}/$totalPages",
+        onPlayPauseClick = {
+          if (ttsManager.isSpeaking) {
+            ttsManager.pause()
+          } else if (ttsManager.isPaused) {
+            ttsManager.resume()
+          } else {
+            startReadingFromPage(currentPageIndex)
+          }
+        },
+        onPreviousClick = {
+          ttsManager.previousChunk(
+            onBoundaryReached = {
+              val prevPage = (ttsReadingPageIndex - 1).coerceAtLeast(0)
+              if (prevPage < ttsReadingPageIndex) {
+                startReadingFromPage(prevPage)
+                true
+              } else {
+                false
+              }
+            }
+          )
+        },
+        onNextClick = {
+          ttsManager.nextChunk(
+            onBoundaryReached = {
+              val nextPage = ttsReadingPageIndex + 1
+              if (nextPage < totalPages) {
+                startReadingFromPage(nextPage)
+                true
+              } else {
+                false
+              }
+            }
+          )
+        },
+        onStopAndClose = {
+          ttsManager.stop()
+          onShowTtsBarChange(false)
+        },
+      )
+    }
+
     // Auto-detected Scanned/OCR Banner (only appears if scanned PDF cannot reflow)
     AnimatedVisibility(visible = ocrFallbackBanner != null) {
       ocrFallbackBanner?.let { bannerText ->
@@ -305,22 +494,27 @@ fun PdfPcViewerStage(
         .background(stageBgColor),
       contentAlignment = Alignment.TopCenter,
     ) {
-      val viewportWidthPx = with(density) { maxWidth.toPx().coerceAtLeast(360f) }
-      val edgeGuardPx = with(density) { 32.dp.toPx() }
-      val fittedWidth = minOf(maxWidth, 780.dp)
+      val viewportWidthDp = maxWidth
+      val viewportWidthPx = with(density) { viewportWidthDp.toPx().coerceAtLeast(360f) }
+      // 30dp edge guard for Android system Back swipe gesture
+      val edgeGuardPx = with(density) { 30.dp.toPx() }
 
       if (readerMode == PdfReaderMode.NORMAL) {
-        // MODE 1: NORMAL MODE (PdfRenderer with 32dp Edge Guard, 1.0x..5.0x Zoom, 150ms High-DPI Re-render & N-1/N+1 Prefetch)
-        val baseRenderWidthPx = with(density) { (fittedWidth - 16.dp).toPx().coerceAtLeast(720f) }
-        val targetBitmapWidthPx = (baseRenderWidthPx * settledZoomScale * 1.25f)
+        // MODE 1: NORMAL MODE (Full-bleed 100%..400% Zoom, 2D Left/Right + Vertical Panning, 150ms High-DPI Re-render)
+        val renderedWidthPx = PdfZoomMath.computeRenderedWidthFromScale(viewportWidthPx, zoomScale)
+        val renderedWidthDp = viewportWidthDp * PdfZoomMath.clampZoomScale(zoomScale)
+        val maxPanX = PdfZoomMath.computeMaxHorizontalPan(viewportWidthPx, renderedWidthPx)
+        val clampedPanX = PdfZoomMath.clampHorizontalPan(panOffsetX, viewportWidthPx, renderedWidthPx)
+
+        val targetBitmapWidthPx = (viewportWidthPx * settledZoomScale * 1.2f)
           .roundToInt()
-          .coerceIn(900, 3200)
+          .coerceIn(900, 4096)
 
         val pageBitmaps = remember(file.absolutePath) {
           mutableStateMapOf<Int, Pair<Int, Bitmap>>()
         }
 
-        // Prefetch currentPage - 1 and currentPage + 1 in background for 60fps scrolling
+        // Prefetch currentPage, currentPage - 1, and currentPage + 1 on Dispatchers.IO for 60fps scrolling
         LaunchedEffect(currentPageIndex, targetBitmapWidthPx, readingTheme) {
           val prefetchIndices = listOf(currentPageIndex, currentPageIndex - 1, currentPageIndex + 1)
             .filter { it in 0 until totalPages }
@@ -332,23 +526,20 @@ fun PdfPcViewerStage(
           }
         }
 
-        val maxPanX = ((viewportWidthPx * (zoomScale - 1f)) / 2f).coerceAtLeast(0f)
-        val clampedPanX = panOffsetX.coerceIn(-maxPanX, maxPanX)
-        val pageCardWidth = (fittedWidth - 16.dp) * zoomScale
-
         Box(
           modifier = Modifier
             .fillMaxSize()
-            // Strict 32dp left/right edge guard so Android's system Back swipe never conflicts
+            .clipToBounds()
+            // Double-tap toggles 100% <-> 175% quickly while respecting the 30dp system Back edge guard
             .pointerInput(viewportWidthPx, edgeGuardPx) {
               detectTapGestures(
                 onDoubleTap = { offset ->
                   if (offset.x > edgeGuardPx && offset.x < viewportWidthPx - edgeGuardPx) {
-                    if (zoomScale > 1.15f) {
+                    if (zoomScale > 1.08f) {
                       zoomScale = 1.0f
                       panOffsetX = 0f
                     } else {
-                      zoomScale = 2.25f
+                      zoomScale = 1.75f
                     }
                   }
                 },
@@ -358,7 +549,7 @@ fun PdfPcViewerStage(
               awaitEachGesture {
                 val down = awaitFirstDown(requireUnconsumed = false)
                 val startX = down.position.x
-                // MANDATORY 32dp EDGE GUARD: Never consume touches starting within 32dp of left/right edges
+                // MANDATORY 30dp EDGE GUARD: Never intercept touches starting within 30dp of left/right screen edges
                 if (startX <= edgeGuardPx || startX >= viewportWidthPx - edgeGuardPx) {
                   return@awaitEachGesture
                 }
@@ -371,14 +562,18 @@ fun PdfPcViewerStage(
                       val zoomChange = event.calculateZoom()
                       val panChange = event.calculatePan()
                       val centroidSize = event.calculateCentroidSize(useCurrent = false)
-                      if (abs(zoomChange - 1f) > 0.008f || centroidSize > 16f) {
+                      if (abs(zoomChange - 1f) > 0.005f || centroidSize > 12f || abs(panChange.x) > 1f) {
                         if (!pinchActive) {
                           pinchActive = true
                           isZooming = true
                         }
-                        zoomScale = (zoomScale * zoomChange).coerceIn(1.0f, 5.0f)
-                        val limit = ((viewportWidthPx * (zoomScale - 1f)) / 2f).coerceAtLeast(0f)
-                        panOffsetX = (panOffsetX + panChange.x).coerceIn(-limit, limit)
+                        zoomScale = PdfZoomMath.clampZoomScale(zoomScale * zoomChange)
+                        val newRenderedW = PdfZoomMath.computeRenderedWidthFromScale(viewportWidthPx, zoomScale)
+                        panOffsetX = PdfZoomMath.clampHorizontalPan(
+                          panOffsetX = panOffsetX + panChange.x,
+                          viewportWidth = viewportWidthPx,
+                          renderedWidth = newRenderedW,
+                        )
                         event.changes.forEach { change ->
                           if (change.positionChanged()) change.consume()
                         }
@@ -388,14 +583,23 @@ fun PdfPcViewerStage(
                         pinchActive = false
                         isZooming = false
                       }
-                      if (pointerCount == 1 && zoomScale > 1.03f) {
+                      if (pointerCount == 1 && zoomScale > 1.01f) {
                         val panChange = event.calculatePan()
-                        // Only consume horizontal pan when zoomed in so vertical LazyColumn scroll stays 60fps
-                        if (abs(panChange.x) > abs(panChange.y) * 1.15f && abs(panChange.x) > 1.5f) {
-                          val limit = ((viewportWidthPx * (zoomScale - 1f)) / 2f).coerceAtLeast(0f)
-                          panOffsetX = (panOffsetX + panChange.x).coerceIn(-limit, limit)
-                          event.changes.forEach { change ->
-                            if (change.positionChanged()) change.consume()
+                        if (abs(panChange.x) > 0.5f) {
+                          val currentRenderedW = PdfZoomMath.computeRenderedWidthFromScale(viewportWidthPx, zoomScale)
+                          val prevPan = panOffsetX
+                          val updatedPan = PdfZoomMath.clampHorizontalPan(
+                            panOffsetX = prevPan + panChange.x,
+                            viewportWidth = viewportWidthPx,
+                            renderedWidth = currentRenderedW,
+                          )
+                          panOffsetX = updatedPan
+                          // Consume pointer event only when movement is predominantly horizontal so vertical
+                          // and diagonal drags let LazyColumn scroll vertically at the exact same time!
+                          if (abs(panChange.x) > abs(panChange.y) * 1.15f && abs(updatedPan - prevPan) > 0.25f) {
+                            event.changes.forEach { change ->
+                              if (change.positionChanged()) change.consume()
+                            }
                           }
                         }
                       }
@@ -410,10 +614,13 @@ fun PdfPcViewerStage(
             },
           contentAlignment = Alignment.TopCenter,
         ) {
+          val horizontalPad = if (zoomScale > 1.02f) 0.dp else 6.dp
           LazyColumn(
             state = listState,
-            modifier = Modifier.fillMaxSize(),
-            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 10.dp),
+            modifier = Modifier
+              .fillMaxSize()
+              .clipToBounds(),
+            contentPadding = PaddingValues(horizontal = horizontalPad, vertical = 8.dp),
             verticalArrangement = Arrangement.spacedBy(10.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
           ) {
@@ -428,13 +635,15 @@ fun PdfPcViewerStage(
                 }
               }
 
+              // requiredWidth forces the page card to truly expand to viewportWidth * (zoomPercent / 100f)
+              // overflowing LazyColumn's maxWidth when zoom > 100%, while offset shifts it by clampedPanX.
               Surface(
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(if (zoomScale > 1.05f) 4.dp else 10.dp),
                 shadowElevation = 2.dp,
                 color = Color.White,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                 modifier = Modifier
-                  .width(pageCardWidth)
+                  .requiredWidth(renderedWidthDp)
                   .offset { IntOffset(clampedPanX.roundToInt(), 0) },
               ) {
                 if (cached != null && !cached.second.isRecycled) {
@@ -534,9 +743,9 @@ fun PdfPcViewerStage(
         }
       }
 
-      // Translucent Pinch-to-Zoom Percentage HUD (appears only while zooming, vanishes on release)
+      // Translucent Pinch-to-Zoom Percentage HUD (appears while zooming, vanishes on release)
       val displayZoomPercent = if (readerMode == PdfReaderMode.NORMAL) {
-        (zoomScale * 100).roundToInt()
+        (zoomScale * 100).roundToInt().coerceIn(100, 400)
       } else {
         reflowFontScale
       }
@@ -561,40 +770,36 @@ fun PdfPcViewerStage(
       }
     }
 
-    // Minimal Page Slider (only for multi-page PDFs; no mode description or static zoom bar)
-    if (totalPages > 1) {
-      Surface(
-        color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 2.dp,
-        border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+    // Bottom PDF Control Bar: Page Indicator + Page Slider + Interactive Zoom % Controls (- / 100%..400% / +)
+    Surface(
+      color = MaterialTheme.colorScheme.surface,
+      tonalElevation = 2.dp,
+      border = BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant),
+      modifier = Modifier
+        .fillMaxWidth()
+        .navigationBarsPadding(),
+    ) {
+      val currentZoomPct = (zoomScale * 100).roundToInt().coerceIn(100, 400)
+      Row(
         modifier = Modifier
           .fillMaxWidth()
-          .navigationBarsPadding(),
+          .padding(horizontal = 10.dp, vertical = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(8.dp),
       ) {
-        Row(
-          modifier = Modifier
-            .fillMaxWidth()
-            .padding(horizontal = 12.dp, vertical = 4.dp),
-          verticalAlignment = Alignment.CenterVertically,
-          horizontalArrangement = Arrangement.spacedBy(10.dp),
-        ) {
-          Text(
-            text = "Trang ${currentPageIndex + 1} / $totalPages",
-            style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
-            color = MaterialTheme.colorScheme.primary,
-          )
+        Text(
+          text = "Trang ${currentPageIndex + 1}/$totalPages",
+          style = MaterialTheme.typography.labelMedium.copy(fontWeight = FontWeight.SemiBold),
+          color = MaterialTheme.colorScheme.primary,
+        )
+
+        if (totalPages > 1) {
           Slider(
             value = currentPageIndex.toFloat(),
             onValueChange = { raw ->
               val target = raw.roundToInt().coerceIn(0, totalPages - 1)
               if (target != currentPageIndex) {
-                currentPageIndex = target
-                prefs.edit().putInt("last_page_$docId", target).apply()
-                if (readerMode == PdfReaderMode.NORMAL) {
-                  scope.launch { listState.scrollToItem(target) }
-                } else {
-                  webViewRef?.evaluateJavascript("jumpToPage(${target + 1});", null)
-                }
+                syncScrollToPage(target)
               }
             },
             valueRange = 0f..(totalPages - 1).coerceAtLeast(1).toFloat(),
@@ -603,6 +808,77 @@ fun PdfPcViewerStage(
               .height(28.dp)
               .testTag("pdf_page_slider"),
           )
+        } else {
+          Spacer(modifier = Modifier.weight(1f))
+        }
+
+        // Interactive Zoom % Controls for Normal Mode (- / % tap-to-reset / +)
+        if (readerMode == PdfReaderMode.NORMAL) {
+          Row(
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(2.dp),
+          ) {
+            IconButton(
+              onClick = {
+                val prevPct = PdfZoomMath.stepZoomPercent(currentZoomPct, zoomIn = false)
+                zoomScale = prevPct / 100f
+                if (prevPct <= 100) panOffsetX = 0f
+              },
+              enabled = currentZoomPct > 100,
+              modifier = Modifier
+                .size(30.dp)
+                .testTag("pdf_zoom_out_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Remove,
+                contentDescription = "Thu nhỏ PDF",
+                modifier = Modifier.size(16.dp),
+              )
+            }
+
+            Surface(
+              shape = RoundedCornerShape(6.dp),
+              color = if (currentZoomPct > 100) {
+                MaterialTheme.colorScheme.primaryContainer
+              } else {
+                MaterialTheme.colorScheme.surfaceContainerHighest
+              },
+              modifier = Modifier
+                .clickable {
+                  zoomScale = 1.0f
+                  panOffsetX = 0f
+                }
+                .testTag("pdf_zoom_reset_badge"),
+            ) {
+              Text(
+                text = "${currentZoomPct}%",
+                style = MaterialTheme.typography.labelSmall.copy(fontWeight = FontWeight.Bold),
+                color = if (currentZoomPct > 100) {
+                  MaterialTheme.colorScheme.onPrimaryContainer
+                } else {
+                  MaterialTheme.colorScheme.onSurface
+                },
+                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+              )
+            }
+
+            IconButton(
+              onClick = {
+                val nextPct = PdfZoomMath.stepZoomPercent(currentZoomPct, zoomIn = true)
+                zoomScale = nextPct / 100f
+              },
+              enabled = currentZoomPct < 400,
+              modifier = Modifier
+                .size(30.dp)
+                .testTag("pdf_zoom_in_button"),
+            ) {
+              Icon(
+                imageVector = Icons.Rounded.Add,
+                contentDescription = "Phóng to PDF",
+                modifier = Modifier.size(16.dp),
+              )
+            }
+          }
         }
       }
     }

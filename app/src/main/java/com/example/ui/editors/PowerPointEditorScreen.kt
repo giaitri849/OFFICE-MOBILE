@@ -113,6 +113,7 @@ import com.example.data.model.OfficeDocument
 import com.example.data.util.LegacyOfficeReader
 import com.example.data.util.OfficeXmlCodec
 import com.example.data.util.PptxDeckDocument
+import com.example.data.util.PptxEffectsSessionStore
 import com.example.data.util.PptxLayoutParser
 import com.example.data.util.PresentationModel
 import com.example.data.util.SlideAnimationTrigger
@@ -149,6 +150,10 @@ fun PowerPointEditorScreen(
   onExportPdf: (OfficeDocument, PresentationModel) -> Unit,
   onRename: (OfficeDocument) -> Unit,
   onShare: (OfficeDocument) -> Unit,
+  onSavePptxDeck: (OfficeDocument, PptxDeckDocument, String?, (OfficeDocument) -> Unit) -> Unit = { _, _, _, _ -> },
+  onSavePptxAsUri: (android.net.Uri, PptxDeckDocument) -> Unit = { _, _ -> },
+  onExportPptxDeckPdf: (OfficeDocument, PptxDeckDocument) -> Unit = { _, _ -> },
+  onOpenLocalPptxUri: (android.net.Uri) -> Unit = {},
 ) {
   val context = LocalContext.current
   var document by remember(docId) { mutableStateOf<OfficeDocument?>(null) }
@@ -220,11 +225,16 @@ fun PowerPointEditorScreen(
     val (parsedPptx, parsedModel) = withContext(Dispatchers.IO) {
       val file = doc?.localOfflinePath?.let { File(it) }
       if (file != null && file.exists()) {
-        val pcDeck = PptxLayoutParser.parsePptx(
+        val rawDeck = PptxLayoutParser.parsePptx(
           file = file,
           appCacheDir = context.cacheDir,
           titleHint = doc.title,
         )
+        val pcDeck = if (!rawDeck.isLegacyPpt && rawDeck.slides.isNotEmpty()) {
+          PptxEffectsSessionStore.applySavedEffects(context, docId, rawDeck)
+        } else {
+          rawDeck
+        }
         val editModel = if (pcDeck.isLegacyPpt) {
           LegacyOfficeReader.readLegacyPptFile(file)
         } else {
@@ -241,12 +251,15 @@ fun PowerPointEditorScreen(
     }
     pptxDeck = parsedPptx
     deck = parsedModel
+    val isBrandNewLocal = docId.startsWith("local_new_")
     if (parsedPptx?.isLegacyPpt == true) {
       showLegacyPptDialog = true
       isPcEditMode = true
     } else if (parsedPptx != null && parsedPptx.slides.isNotEmpty()) {
-      isPcEditMode = false
+      // Newly created PowerPoint opens straight into PC 8-Tab Ribbon Editor; existing files open in clean Preview Mode
+      isPcEditMode = isBrandNewLocal
     } else {
+      pptxDeck = com.example.data.util.PptxDesignCatalog.createBlankDeck(doc?.title ?: "Bài thuyết trình mới")
       isPcEditMode = true
     }
     selectedIndex = 0
@@ -375,20 +388,35 @@ fun PowerPointEditorScreen(
     )
   }
 
-  // Fullscreen Landscape PC Slideshow Mode (for .pptx PC-Layout viewer)
+  // Fullscreen Landscape PC Slideshow Mode (for .pptx PC-Layout viewer & editor, skipping hidden slides)
   val activePptxDeck = pptxDeck
   if (isPcSlideshowActive && activePptxDeck != null && activePptxDeck.slides.isNotEmpty()) {
+    val visibleSlides = remember(activePptxDeck.slides) {
+      val shown = activePptxDeck.slides.filterNot { it.isHidden }
+      if (shown.isNotEmpty()) shown else activePptxDeck.slides
+    }
+    val visibleDeck = remember(activePptxDeck, visibleSlides) {
+      activePptxDeck.copy(slides = visibleSlides)
+    }
+    val targetSlideNum = activePptxDeck.slides.getOrNull(selectedIndex)?.slideNumber
+    val mappedStartIndex = visibleSlides.indexOfFirst { it.slideNumber == targetSlideNum }
+      .takeIf { it >= 0 } ?: 0
+
     PptxPcSlideshowOverlay(
-      deck = activePptxDeck,
-      startIndex = selectedIndex,
-      onSlideChanged = { selectedIndex = it },
+      deck = visibleDeck,
+      startIndex = mappedStartIndex,
+      onSlideChanged = { visIdx ->
+        val origNum = visibleSlides.getOrNull(visIdx)?.slideNumber
+        val origIdx = activePptxDeck.slides.indexOfFirst { it.slideNumber == origNum }
+        if (origIdx >= 0) selectedIndex = origIdx
+      },
       onExit = { isPcSlideshowActive = false },
     )
     return
   }
 
-  // PC-Layout Normal View (default for every .pptx file)
-  if (!isPcEditMode && activePptxDeck != null && activePptxDeck.slides.isNotEmpty()) {
+  // Clean PC-Layout Preview Mode (default for existing .pptx files)
+  if (!isPcEditMode && activePptxDeck != null && activePptxDeck.slides.isNotEmpty() && !activePptxDeck.isLegacyPpt) {
     PptxPcNormalView(
       document = document,
       deck = activePptxDeck,
@@ -398,6 +426,51 @@ fun PowerPointEditorScreen(
       onSwitchToEditor = { isPcEditMode = true },
       onBack = onBack,
       onShare = onShare,
+      onDeckUpdated = { updated ->
+        pptxDeck = updated
+        PptxEffectsSessionStore.saveDeckEffects(context, docId, updated)
+      },
+    )
+    return
+  }
+
+  // Full PC 8-Tab Ribbon PowerPoint Editor (for new .pptx files & Edit Mode from Preview)
+  if (isPcEditMode && activePptxDeck != null && !activePptxDeck.isLegacyPpt) {
+    val curDoc = document
+    PptxPcEditorScreen(
+      documentTitle = curDoc?.title ?: "Bài thuyết trình mới.pptx",
+      isUntitledNewDoc = docId.startsWith("local_new_"),
+      fileSizeBytes = curDoc?.sizeBytes ?: 0L,
+      deck = activePptxDeck,
+      currentSlideIndex = selectedIndex,
+      onSlideIndexChange = { selectedIndex = it },
+      onDeckChange = { updated ->
+        pptxDeck = updated
+        PptxEffectsSessionStore.saveDeckEffects(context, docId, updated)
+      },
+      onSaveDeck = { updatedDeck, renameTo ->
+        pptxDeck = updatedDeck
+        PptxEffectsSessionStore.saveDeckEffects(context, docId, updatedDeck)
+        curDoc?.let { d ->
+          onSavePptxDeck(d, updatedDeck, renameTo) { savedDoc ->
+            document = savedDoc
+          }
+        }
+      },
+      onSaveAsUri = { uri, updatedDeck ->
+        onSavePptxAsUri(uri, updatedDeck)
+      },
+      onExportPdf = { updatedDeck ->
+        curDoc?.let { d -> onExportPptxDeckPdf(d, updatedDeck) }
+      },
+      onOpenPptxUri = onOpenLocalPptxUri,
+      onStartSlideshow = { startIdx ->
+        selectedIndex = startIdx
+        isPcSlideshowActive = true
+      },
+      onExitToPreview = {
+        isPcEditMode = false
+      },
     )
     return
   }

@@ -232,9 +232,9 @@ class DocumentRepository(
           targetFile,
           OfficeXmlCodec.defaultSpreadsheet(),
         )
-        DocumentType.SLIDE -> OfficeXmlCodec.writePptx(
+        DocumentType.SLIDE -> com.example.data.util.PptxOoxmlWriter.writePptx(
           targetFile,
-          OfficeXmlCodec.defaultPresentation(cleanTitle),
+          com.example.data.util.PptxDesignCatalog.createBlankDeck(cleanTitle),
         )
         else -> targetFile.writeText(cleanTitle, Charsets.UTF_8)
       }
@@ -332,6 +332,63 @@ class DocumentRepository(
       dao.upsertDocument(RecentDocumentEntity.fromModel(updated))
       updated
     }
+
+  suspend fun savePptxDeckDocument(
+    doc: OfficeDocument,
+    deck: com.example.data.util.PptxDeckDocument,
+    renameToTitle: String? = null,
+  ): OfficeDocument = withContext(Dispatchers.IO) {
+    val target = resolveWritableFile(doc, "pptx")
+    com.example.data.util.PptxOoxmlWriter.writePptx(target, deck)
+    val finalTitle = if (!renameToTitle.isNullOrBlank()) {
+      val clean = renameToTitle.trim()
+      if (clean.endsWith(".pptx", ignoreCase = true)) clean else "$clean.pptx"
+    } else {
+      doc.title
+    }
+    if (!renameToTitle.isNullOrBlank() || doc.id.startsWith("local_new_")) {
+      com.example.data.util.PptxOoxmlWriter.exportToPublicDocumentsEduOffice(context, target, finalTitle)
+    }
+    val updated = doc.copy(
+      title = finalTitle,
+      localOfflinePath = target.absolutePath,
+      sizeBytes = target.length(),
+      lastModifiedMillis = System.currentTimeMillis(),
+      isSample = false,
+    )
+    dao.upsertDocument(RecentDocumentEntity.fromModel(updated))
+    updated
+  }
+
+  suspend fun savePptxDeckToUri(uri: Uri, deck: com.example.data.util.PptxDeckDocument) =
+    withContext(Dispatchers.IO) {
+      context.contentResolver.openOutputStream(uri, "wt")?.buffered()?.use { os ->
+        com.example.data.util.PptxOoxmlWriter.writePptxToStream(os, deck)
+      } ?: error("Không thể mở tệp đích để lưu")
+    }
+
+  suspend fun exportPptxDeckToPdf(
+    doc: OfficeDocument,
+    deck: com.example.data.util.PptxDeckDocument,
+  ): OfficeDocument = withContext(Dispatchers.IO) {
+    val offlineDir = File(context.filesDir, "offline_docs").apply { mkdirs() }
+    val base = doc.title.substringBeforeLast('.').replace(Regex("[^a-zA-Z0-9._-]"), "_")
+    val pdfFile = File(offlineDir, "${System.currentTimeMillis()}_${base}.pdf")
+    com.example.data.util.PptxOoxmlWriter.exportDeckToPdf(context, deck, pdfFile)
+    val exported = OfficeDocument(
+      id = "local_pdf_${UUID.randomUUID()}",
+      title = "${doc.title.substringBeforeLast('.')}.pdf",
+      type = DocumentType.PDF,
+      source = DocumentSource.LOCAL,
+      uriOrUrl = pdfFile.absolutePath,
+      mimeType = "application/pdf",
+      sizeBytes = pdfFile.length(),
+      lastModifiedMillis = System.currentTimeMillis(),
+      localOfflinePath = pdfFile.absolutePath,
+    )
+    dao.upsertDocument(RecentDocumentEntity.fromModel(exported))
+    exported
+  }
 
   suspend fun exportWordToPdf(doc: OfficeDocument, paragraphs: List<WordParagraph>): OfficeDocument =
     withContext(Dispatchers.IO) {

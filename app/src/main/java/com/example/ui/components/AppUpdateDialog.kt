@@ -189,23 +189,6 @@ fun AppUpdateDialog(
         }
       }
     },
-    dismissButton = {
-      Row {
-        if (info.apkDownloadUrl != null) {
-          TextButton(
-            onClick = { onOpenGitHubReleasePage(info.releasePageUrl) },
-            enabled = !updateState.isDownloading,
-          ) {
-            Text("Xem trên GitHub")
-          }
-        }
-        TextButton(
-          onClick = onDismiss,
-          enabled = !updateState.isDownloading,
-        ) {
-          Text("Để sau")
-        }
-      }
-    },
+    dismissButton = null,
   )
 }

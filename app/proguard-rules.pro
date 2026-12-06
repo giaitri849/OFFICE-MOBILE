@@ -15,8 +15,11 @@
 -keep class com.example.ui.editors.*JsBridge { *; }
 -keep class com.example.ui.editors.EdgeGuardedPdfWebView { *; }
 
-# Preserve data models, JSON serialization, and Office/PDF/Video utilities
+# Preserve data models, GitHub Release JSON DTOs, and Office/PDF/Video utilities
 -keep class com.example.data.model.** { *; }
+-keep class com.example.data.remote.** { *; }
+-keep class com.example.data.repository.AppUpdateInfo { *; }
+-keep class com.example.data.repository.UpdateCheckResult* { *; }
 -keep class com.example.data.util.** { *; }
 
 # Preserve pdfbox-android classes and resources

@@ -635,6 +635,7 @@ object PptxLayoutParser {
   ): PptxSlidePage {
     var slideBg: PptxBackground? = null
     var showMasterSp = true
+    var isHidden = false
     var transitionSpec: PptxTransitionSpec? = null
     var timeline = PptxSlideTimeline()
     val slideElements = mutableListOf<PptxElement>()
@@ -647,6 +648,7 @@ object PptxLayoutParser {
           when (localName(parser.name)) {
             "sld" -> {
               if (attrValue(parser, "showMasterSp") == "0") showMasterSp = false
+              if (attrValue(parser, "show") == "0") isHidden = true
             }
             "bg" -> {
               slideBg = parseBackground(parser, rels, theme, mediaMap)
@@ -720,6 +722,7 @@ object PptxLayoutParser {
       transitionDurationMs = resolvedSpec.durationMs,
       transition = resolvedSpec,
       timeline = timeline,
+      isHidden = isHidden,
     )
   }
 
@@ -1707,6 +1710,8 @@ object PptxLayoutParser {
     var colorAlpha = 1f
     var fontFamily: String? = null
     var hyperlink: PptxHyperlinkAction? = null
+    var highlightColorHex: String? = null
+    var hasShadow = false
     val textBuilder = StringBuilder()
 
     var event = parser.next()
@@ -1729,12 +1734,18 @@ object PptxLayoutParser {
                     colorHex = it.hex
                     colorAlpha = it.alpha
                   }
+                  "highlight" -> parseFirstColorInside(parser, theme)?.let {
+                    highlightColorHex = it.hex
+                  }
+                  "outerShdw" -> {
+                    hasShadow = true
+                  }
                   "hlinkClick" -> {
                     hyperlink = parseHyperlinkAction(parser, rels, slidePathToIndex) ?: hyperlink
                   }
-                  "latin", "ea" -> {
+                  "latin", "ea", "cs" -> {
                     val tf = attrValue(parser, "typeface")
-                    if (!tf.isNullOrBlank()) {
+                    if (!tf.isNullOrBlank() && (fontFamily == null || localName(parser.name) == "latin")) {
                       fontFamily = when {
                         tf.startsWith("+mj") -> theme.majorFont
                         tf.startsWith("+mn") -> theme.minorFont
@@ -1776,6 +1787,8 @@ object PptxLayoutParser {
       colorAlpha = colorAlpha,
       fontFamily = fontFamily,
       hyperlink = hyperlink,
+      highlightColorHex = highlightColorHex,
+      hasShadow = hasShadow,
     )
   }
 

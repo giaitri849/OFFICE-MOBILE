@@ -1,5 +1,6 @@
 package com.example.data.remote
 
+import androidx.annotation.Keep
 import com.squareup.moshi.Json
 import com.squareup.moshi.JsonClass
 import com.squareup.moshi.Moshi
@@ -14,8 +15,10 @@ import retrofit2.http.Path
 import retrofit2.http.Query
 import java.util.concurrent.TimeUnit
 
+@Keep
 @JsonClass(generateAdapter = true)
 data class GitHubReleaseDto(
+  @Json(name = "id") val id: Long = 0L,
   @Json(name = "tag_name") val tagName: String = "",
   @Json(name = "name") val name: String? = null,
   @Json(name = "body") val body: String? = null,
@@ -26,20 +29,24 @@ data class GitHubReleaseDto(
   @Json(name = "assets") val assets: List<GitHubAssetDto> = emptyList(),
 )
 
+@Keep
 @JsonClass(generateAdapter = true)
 data class GitHubAssetDto(
+  @Json(name = "id") val id: Long = 0L,
   @Json(name = "name") val name: String = "",
   @Json(name = "size") val size: Long = 0L,
   @Json(name = "browser_download_url") val browserDownloadUrl: String = "",
   @Json(name = "content_type") val contentType: String? = null,
 )
 
+@Keep
 @JsonClass(generateAdapter = true)
 data class GitHubWorkflowRunsResponse(
   @Json(name = "total_count") val totalCount: Int = 0,
   @Json(name = "workflow_runs") val workflowRuns: List<GitHubWorkflowRunDto> = emptyList(),
 )
 
+@Keep
 @JsonClass(generateAdapter = true)
 data class GitHubWorkflowRunDto(
   @Json(name = "id") val id: Long = 0L,
@@ -53,11 +60,13 @@ data class GitHubWorkflowRunDto(
   @Json(name = "head_commit") val headCommit: GitHubHeadCommitDto? = null,
 )
 
+@Keep
 @JsonClass(generateAdapter = true)
 data class GitHubHeadCommitDto(
   @Json(name = "message") val message: String? = null,
 )
 
+@Keep
 interface GitHubUpdateApi {
   @GET("repos/{owner}/{repo}/releases/latest")
   suspend fun getLatestRelease(

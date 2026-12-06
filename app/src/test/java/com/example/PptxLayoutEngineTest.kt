@@ -533,7 +533,7 @@ class PptxLayoutEngineTest {
  * Test-only XmlPullParser backed by standard JDK DOM DocumentBuilderFactory so JVM unit tests
  * execute the exact same XmlPullParser traversal as Android's android.util.Xml.newPullParser().
  */
-private class JvmDomXmlPullParser : XmlPullParser {
+internal class JvmDomXmlPullParser : XmlPullParser {
   private data class Event(
     val type: Int,
     val depth: Int,

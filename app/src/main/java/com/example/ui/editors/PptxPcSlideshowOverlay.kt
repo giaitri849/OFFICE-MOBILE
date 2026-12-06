@@ -211,7 +211,7 @@ fun PptxPcSlideshowOverlay(
   // User-configurable Auto-Play Slideshow (3s / 5s / 10s + Loop toggle)
   var customAutoPlayEnabled by remember { mutableStateOf(false) }
   var customAutoPlayIntervalSec by remember { mutableIntStateOf(5) }
-  var loopSlideshow by remember { mutableStateOf(false) }
+  var loopSlideshow by remember(deck.loopSlideshow) { mutableStateOf(deck.loopSlideshow) }
 
   // Active embedded hardware-accelerated video player inside slideshow
   var activeSlideshowVideo by remember { mutableStateOf<ActiveEmbeddedVideo?>(null) }

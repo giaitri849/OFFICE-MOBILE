@@ -156,51 +156,18 @@ fun DocxPcViewerScreen(
   var showThemeAndSpacingSheet by remember { mutableStateOf(false) }
   var jumpHeadingSignal by remember { mutableStateOf(0 to "") }
 
-  // Text-to-Speech (Vietnamese)
-  var ttsInstance by remember { mutableStateOf<TextToSpeech?>(null) }
-  var isTtsSpeaking by remember { mutableStateOf(false) }
-  var ttsSpeed by remember { mutableFloatStateOf(1.0f) }
+  // Multi-Language Text-to-Speech (Auto / Vietnamese / English / Khmer)
+  val ttsManager = com.example.data.util.rememberMultiLanguageTtsManager()
+  var showTtsBar by remember { mutableStateOf(false) }
 
-  DisposableEffect(context) {
-    var engine: TextToSpeech? = null
-    engine = TextToSpeech(context) { status ->
-      if (status == TextToSpeech.SUCCESS) {
-        val viResult = engine?.setLanguage(Locale("vi", "VN"))
-        if (viResult == TextToSpeech.LANG_MISSING_DATA || viResult == TextToSpeech.LANG_NOT_SUPPORTED) {
-          engine?.setLanguage(Locale.getDefault())
-        }
-      }
+  fun startOrToggleDocxTts() {
+    val plainText = pcDocument.extractFullPlainText().trim()
+    if (plainText.isEmpty()) {
+      Toast.makeText(context, "Không có nội dung văn bản để đọc thành tiếng", Toast.LENGTH_SHORT).show()
+      return
     }
-    ttsInstance = engine
-    onDispose {
-      runCatching {
-        engine?.stop()
-        engine?.shutdown()
-      }
-      ttsInstance = null
-    }
-  }
-
-  fun toggleTtsPlayback() {
-    val engine = ttsInstance ?: return
-    if (isTtsSpeaking) {
-      runCatching { engine.stop() }
-      isTtsSpeaking = false
-    } else {
-      val plainText = pcDocument.extractFullPlainText().trim()
-      if (plainText.isEmpty()) {
-        Toast.makeText(context, "Không có nội dung văn bản để đọc thành tiếng", Toast.LENGTH_SHORT).show()
-        return
-      }
-      engine.setSpeechRate(ttsSpeed)
-      // Speak in chunks of up to 3500 chars to respect Android TTS max utterance length
-      val chunks = plainText.chunked(3500)
-      chunks.forEachIndexed { idx, chunk ->
-        val queueMode = if (idx == 0) TextToSpeech.QUEUE_FLUSH else TextToSpeech.QUEUE_ADD
-        engine.speak(chunk, queueMode, null, "docx_tts_$idx")
-      }
-      isTtsSpeaking = true
-    }
+    showTtsBar = true
+    ttsManager.togglePlayPause(fallbackTextProvider = { plainText })
   }
 
   val isDriveLinked = document != null && (
@@ -393,40 +360,28 @@ fun DocxPcViewerScreen(
         ) {
 
           FilterChip(
-            selected = isTtsSpeaking,
-            onClick = { toggleTtsPlayback() },
+            selected = showTtsBar || ttsManager.isSpeaking,
+            onClick = { startOrToggleDocxTts() },
             label = {
+              val labelText = if (ttsManager.isSpeaking) {
+                "Đang đọc (${ttsManager.activeLocaleLabel} • ${ttsManager.speechRate}x)"
+              } else {
+                "Đọc văn bản (Việt/Anh/Khmer)"
+              }
               Text(
-                if (isTtsSpeaking) "Dừng đọc (${ttsSpeed}x)" else "Đọc to (${ttsSpeed}x)",
+                labelText,
                 style = MaterialTheme.typography.labelSmall,
               )
             },
             leadingIcon = {
               Icon(
-                imageVector = if (isTtsSpeaking) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
+                imageVector = if (ttsManager.isSpeaking) Icons.Rounded.Stop else Icons.AutoMirrored.Rounded.VolumeUp,
                 contentDescription = null,
                 modifier = Modifier.size(15.dp),
               )
             },
             modifier = Modifier.testTag("docx_pc_tts_chip"),
           )
-
-          if (isTtsSpeaking) {
-            FilterChip(
-              selected = false,
-              onClick = {
-                ttsSpeed = when (ttsSpeed) {
-                  0.8f -> 1.0f
-                  1.0f -> 1.25f
-                  1.25f -> 1.5f
-                  else -> 0.8f
-                }
-                ttsInstance?.setSpeechRate(ttsSpeed)
-              },
-              label = { Text("Tốc độ ${ttsSpeed}x", style = MaterialTheme.typography.labelSmall) },
-              modifier = Modifier.testTag("docx_pc_tts_speed_chip"),
-            )
-          }
 
           FilterChip(
             selected = false,
@@ -453,6 +408,24 @@ fun DocxPcViewerScreen(
             modifier = Modifier.testTag("docx_pc_copy_text_chip"),
           )
         }
+      }
+
+      AnimatedVisibility(visible = showTtsBar || ttsManager.isSpeaking || ttsManager.isPaused) {
+        com.example.ui.components.MultiLanguageTtsBar(
+          ttsManager = ttsManager,
+          statusLabel = "Word",
+          onPlayPauseClick = {
+            ttsManager.togglePlayPause(
+              fallbackTextProvider = { pcDocument.extractFullPlainText().trim() },
+            )
+          },
+          onPreviousClick = { ttsManager.previousChunk() },
+          onNextClick = { ttsManager.nextChunk() },
+          onStopAndClose = {
+            ttsManager.stop()
+            showTtsBar = false
+          },
+        )
       }
 
       // Collapsible In-Document Search Bar
