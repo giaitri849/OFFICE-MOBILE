@@ -3,11 +3,11 @@ name: Build and Release Android APK
 on:
   push:
     branches: [ main, master ]
-    tags: [ 'v*' ]
+    tags: [ 'v*', 'V.*' ]
   workflow_dispatch:
     inputs:
       version_name:
-        description: 'Phien ban phat hanh (vi du: 1.0.5, de trong de tu dong tang)'
+        description: 'Phien ban phat hanh (vi du: 1.0.5 hoac V.06.12.2026, de trong de tu dong tang)'
         required: false
         default: ''
 
@@ -33,178 +33,328 @@ jobs:
           distribution: 'temurin'
           java-version: '21'
 
-      - name: Thiet lap Gradle tu dong
+      - name: Thiet lap Gradle 9.3.1
         uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: '9.3.1'
 
-      - name: Xac dinh phien ban phat hanh
-        id: version
+      - name: Xac dinh phien ban va thu muc du an
+        id: meta
         run: |
+          set -euo pipefail
+
+          if [ -f "gradlew" ] || [ -f "settings.gradle" ] || [ -f "settings.gradle.kts" ]; then
+            PROJECT_DIR="."
+          else
+            ROOT_FILE=$(find . -maxdepth 3 \( -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1 || true)
+            if [ -z "$ROOT_FILE" ]; then
+              echo "LOI: Khong tim thay tep du an Android (settings.gradle / gradlew)."
+              exit 1
+            fi
+            PROJECT_DIR=$(dirname "$ROOT_FILE")
+          fi
+
           RUN_NUM=${{ github.run_number }}
           APP_VERSION_CODE=$((1 + RUN_NUM))
-          INPUT_NAME="${{ github.event.inputs.version_name }}"
+          INPUT_NAME=$(echo "${{ github.event.inputs.version_name }}" | tr -d ' /\\')
+
           if [ -n "$INPUT_NAME" ]; then
+            if [[ "$INPUT_NAME" == v* ]] || [[ "$INPUT_NAME" == V.* ]]; then
+              RELEASE_TAG="$INPUT_NAME"
+            else
+              RELEASE_TAG="v${INPUT_NAME}"
+            fi
             APP_VERSION_NAME="${INPUT_NAME#v}"
-          elif [[ "${{ github.ref }}" == refs/tags/v* ]]; then
+            APP_VERSION_NAME="${APP_VERSION_NAME#V.}"
+          elif [[ "${{ github.ref }}" == refs/tags/* ]]; then
+            RELEASE_TAG="${GITHUB_REF_NAME}"
             APP_VERSION_NAME="${GITHUB_REF_NAME#v}"
+            APP_VERSION_NAME="${APP_VERSION_NAME#V.}"
           else
             APP_VERSION_NAME="1.0.${RUN_NUM}"
+            RELEASE_TAG="v${APP_VERSION_NAME}"
           fi
+
+          echo "PROJECT_DIR=${PROJECT_DIR}" >> "$GITHUB_ENV"
           echo "APP_VERSION_CODE=${APP_VERSION_CODE}" >> "$GITHUB_ENV"
           echo "APP_VERSION_NAME=${APP_VERSION_NAME}" >> "$GITHUB_ENV"
+          echo "RELEASE_TAG=${RELEASE_TAG}" >> "$GITHUB_ENV"
+
+          echo "project_dir=${PROJECT_DIR}" >> "$GITHUB_OUTPUT"
           echo "version_code=${APP_VERSION_CODE}" >> "$GITHUB_OUTPUT"
           echo "version_name=${APP_VERSION_NAME}" >> "$GITHUB_OUTPUT"
-          echo "Building Edu Office v${APP_VERSION_NAME} (versionCode=${APP_VERSION_CODE})"
+          echo "release_tag=${RELEASE_TAG}" >> "$GITHUB_OUTPUT"
 
-      - name: Khoi phuc hoac tao khoa ky debug.keystore
+          echo "=== THONG TIN PHIEN BAN ==="
+          echo "Thu muc du an : ${PROJECT_DIR}"
+          echo "Tag phat hanh : ${RELEASE_TAG}"
+          echo "Version Name  : ${APP_VERSION_NAME}"
+          echo "Version Code  : ${APP_VERSION_CODE}"
+
+      - name: Dam bao tep debug.keystore ton tai cho Gradle
         env:
           DEBUG_KEYSTORE_BASE64: ${{ secrets.DEBUG_KEYSTORE_BASE64 }}
         run: |
           python3 << 'EOF'
           import base64, os, pathlib, re, subprocess
 
-          root = pathlib.Path(".")
-          project_dir = root
-          for pat in ("gradlew", "settings.gradle", "settings.gradle.kts"):
-              found = (
-                  sorted(root.glob(pat))
-                  + sorted(root.glob(f"*/{pat}"))
-                  + sorted(root.glob(f"*/*/{pat}"))
-              )
-              if found:
-                  project_dir = found[0].parent
-                  break
-
+          project_dir = pathlib.Path(os.environ.get("PROJECT_DIR", "."))
           ks_path = project_dir / "debug.keystore"
           b64_file = project_dir / "debug.keystore.base64"
-          b64_secret = os.environ.get("DEBUG_KEYSTORE_BASE64", "").strip()
+          b64_secret = re.sub(r"\s+", "", os.environ.get("DEBUG_KEYSTORE_BASE64", ""))
+
           if b64_file.exists():
-              ks_path.write_bytes(base64.b64decode(b64_file.read_text(encoding="utf-8").strip()))
-              print("Da khoi phuc debug.keystore tu debug.keystore.base64 trong repo (khop OAuth SHA-1 trong google-services.json).")
+              ks_path.write_bytes(base64.b64decode(re.sub(r"\s+", "", b64_file.read_text(encoding="utf-8"))))
           elif b64_secret:
               ks_path.write_bytes(base64.b64decode(b64_secret))
-              print("Da khoi phuc debug.keystore co dinh tu GitHub Secrets.")
-          elif ks_path.exists():
-              print("Da co san debug.keystore trong repo.")
-          else:
-              print("CANH BAO: Chua co secret DEBUG_KEYSTORE_BASE64. Hay them secret nay de ban cap nhat cai de duoc ban cu.")
-              text = ""
-              for rel in ("app/build.gradle.kts", "app/build.gradle"):
-                  f = project_dir / rel
-                  if f.exists():
-                      text = f.read_text(encoding="utf-8", errors="ignore")
-                      break
-
-              block = ""
-              idx = text.find("debugConfig")
-              if idx != -1:
-                  start = text.find("{", idx)
-                  if start != -1:
-                      depth = 0
-                      for i in range(start, len(text)):
-                          if text[i] == "{":
-                              depth += 1
-                          elif text[i] == "}":
-                              depth -= 1
-                              if depth == 0:
-                                  block = text[start:i + 1]
-                                  break
-
-              def extract_pass(key, default="android"):
-                  m_line = re.search(rf"{key}[^\n]*", block)
-                  if not m_line:
-                      return default
-                  line = m_line.group(0)
-                  m_fb = re.search(r'\?:\s*[\'"]([^\'"]+)[\'"]', line)
-                  if m_fb:
-                      return m_fb.group(1)
-                  m_lit = re.search(rf'{key}\s*[=(]\s*[\'"]([^\'"]+)[\'"]', line)
-                  if m_lit:
-                      return m_lit.group(1)
-                  return default
-
-              store_pass = extract_pass("storePassword", "android")
-              key_pass = extract_pass("keyPassword", "android")
-              key_alias = "androiddebugkey"
-
+          elif not ks_path.exists():
               subprocess.run([
                   "keytool", "-genkeypair", "-v",
                   "-storetype", "JKS",
                   "-keystore", str(ks_path),
-                  "-storepass", store_pass,
-                  "-alias", key_alias,
-                  "-keypass", key_pass,
+                  "-storepass", "android",
+                  "-alias", "androiddebugkey",
+                  "-keypass", "android",
                   "-keyalg", "RSA",
                   "-keysize", "2048",
                   "-validity", "10000",
                   "-dname", "CN=Android Debug,O=Android,C=US",
               ], check=True)
-
-          subprocess.run([
-              "keytool", "-list", "-v",
-              "-keystore", str(ks_path),
-              "-alias", "androiddebugkey",
-              "-storepass", "android",
-              "-keypass", "android",
-          ], check=False)
+          print(f"debug.keystore san sang tai: {ks_path}")
           EOF
 
-      - name: Bien dich file APK
+      - name: Dam bao tai nguyen default_web_client_id khong bi thieu
         env:
-          JAVA_TOOL_OPTIONS: -Djava.awt.headless=true
-          ORG_GRADLE_OPTS: -Dorg.gradle.daemon=false -Djava.awt.headless=true
+          GOOGLE_WEB_CLIENT_ID: ${{ secrets.GOOGLE_WEB_CLIENT_ID }}
         run: |
-          if [ -f "gradlew" ] || [ -f "settings.gradle" ] || [ -f "settings.gradle.kts" ]; then
-            PROJECT_DIR="."
-          else
-            ROOT_FILE=$(find . -maxdepth 3 \( -name "gradlew" -o -name "settings.gradle" -o -name "settings.gradle.kts" \) | head -n 1)
-            if [ -z "$ROOT_FILE" ]; then
-              echo "LOI: Khong tim thay tep du an Android."
+          python3 << 'EOF'
+          import os, pathlib, re
+          from xml.sax.saxutils import escape
+
+          project_dir = pathlib.Path(os.environ.get("PROJECT_DIR", "."))
+          values_dir = project_dir / "app" / "src" / "main" / "res" / "values"
+          values_dir.mkdir(parents=True, exist_ok=True)
+          strings_file = values_dir / "strings.xml"
+
+          secret_id = os.environ.get("GOOGLE_WEB_CLIENT_ID", "").strip()
+
+          existing_file = None
+          for xml_path in sorted(values_dir.glob("*.xml")):
+              content = xml_path.read_text(encoding="utf-8", errors="ignore")
+              if re.search(r'name\s*=\s*["\']default_web_client_id["\']', content):
+                  existing_file = xml_path
+                  break
+
+          if existing_file is not None:
+              if secret_id:
+                  content = existing_file.read_text(encoding="utf-8")
+                  new_content = re.sub(
+                      r'(<string\s+[^>]*name\s*=\s*["\']default_web_client_id["\'][^>]*>)(.*?)(</string>)',
+                      lambda m: f"{m.group(1)}{escape(secret_id)}{m.group(3)}",
+                      content,
+                      flags=re.DOTALL,
+                  )
+                  existing_file.write_text(new_content, encoding="utf-8")
+                  print(f"Da cap nhat default_web_client_id tu GitHub Secret vao {existing_file}")
+              else:
+                  print(f"Da co san default_web_client_id trong {existing_file}")
+          else:
+              client_id = secret_id if secret_id else "YOUR_WEB_CLIENT_ID.apps.googleusercontent.com"
+              entry = f'    <string name="default_web_client_id" translatable="false">{escape(client_id)}</string>\n'
+              if strings_file.exists():
+                  content = strings_file.read_text(encoding="utf-8")
+                  if "</resources>" in content:
+                      content = content.replace("</resources>", entry + "</resources>", 1)
+                  else:
+                      content = content.rstrip() + "\n" + entry
+                  strings_file.write_text(content, encoding="utf-8")
+              else:
+                  strings_file.write_text(
+                      '<?xml version="1.0" encoding="utf-8"?>\n<resources>\n' + entry + '</resources>\n',
+                      encoding="utf-8",
+                  )
+              if secret_id:
+                  print(f"Da tu dong bo sung default_web_client_id tu GitHub Secret vao {strings_file}")
+              else:
+                  print(f"CANH BAO: Thieu default_web_client_id -> da chen gia tri tam vao {strings_file} de build thanh cong. Hay tao Secret GOOGLE_WEB_CLIENT_ID de dang nhap Google Drive hoat dong.")
+          EOF
+
+      - name: Kiem tra va giai ma khoa ky Release
+        id: signing
+        env:
+          RELEASE_KEYSTORE_BASE64: ${{ secrets.RELEASE_KEYSTORE_BASE64 }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "${RELEASE_KEYSTORE_BASE64:-}" ] && [ -n "${RELEASE_STORE_PASSWORD:-}" ]; then
+            ALIAS="${RELEASE_KEY_ALIAS:-eduoffice_release}"
+            echo "$RELEASE_KEYSTORE_BASE64" | tr -d '\r\n ' | base64 --decode > "$RUNNER_TEMP/release.keystore"
+
+            echo "=== XAC THUC KHOA RELEASE ==="
+            if ! keytool -list -v \
+              -keystore "$RUNNER_TEMP/release.keystore" \
+              -alias "$ALIAS" \
+              -storepass "$RELEASE_STORE_PASSWORD" > "$RUNNER_TEMP/cert_info.txt" 2>&1; then
+              echo "LOI: Khong mo duoc release.keystore. Kiem tra lai RELEASE_KEY_ALIAS va RELEASE_STORE_PASSWORD trong GitHub Secrets."
+              cat "$RUNNER_TEMP/cert_info.txt"
               exit 1
             fi
-            PROJECT_DIR=$(dirname "$ROOT_FILE")
+            grep -E "Alias name:|SHA1:|SHA256:" "$RUNNER_TEMP/cert_info.txt" || true
+            echo "mode=release" >> "$GITHUB_OUTPUT"
+          else
+            echo "CANH BAO: Chua cau hinh du Secret Release -> he thong tu dong build che do Debug."
+            echo "mode=debug" >> "$GITHUB_OUTPUT"
           fi
 
+      - name: Tu dong nap font chu Khmer va kiem tra tai nguyen assets
+        run: |
+          set -euo pipefail
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq fonts-noto-core fonts-khmeros || true
+
+          ASSETS_DIR="$PROJECT_DIR/app/src/main/assets"
+          FONT_DIR="$ASSETS_DIR/fonts"
+          mkdir -p "$FONT_DIR"
+
+          copy_first() {
+            local pattern="$1"
+            local dest="$2"
+            local found
+            found=$(find /usr/share/fonts -type f -iname "$pattern" 2>/dev/null | head -n 1 || true)
+            if [ -n "$found" ]; then
+              cp "$found" "$FONT_DIR/$dest"
+            fi
+          }
+
+          copy_first "NotoSansKhmer-Regular.ttf" "NotoSansKhmer-Regular.ttf"
+          copy_first "NotoSansKhmer-Bold.ttf" "NotoSansKhmer-Bold.ttf"
+          copy_first "NotoSerifKhmer-Regular.ttf" "NotoSerifKhmer-Regular.ttf"
+          copy_first "KhmerOS.ttf" "KhmerOS.ttf"
+          copy_first "KhmerOSbattambang.ttf" "KhmerOSbattambang.ttf"
+          copy_first "KhmerOSsiemreap.ttf" "KhmerOSsiemreap.ttf"
+          copy_first "KhmerOSmuollight.ttf" "KhmerOSmuollight.ttf"
+
+          FALLBACK_KH=$(find /usr/share/fonts -type f -iname "*khmer*.ttf" 2>/dev/null | head -n 1 || true)
+          if [ -n "$FALLBACK_KH" ]; then
+            [ -f "$FONT_DIR/NotoSansKhmer-Regular.ttf" ] || cp "$FALLBACK_KH" "$FONT_DIR/NotoSansKhmer-Regular.ttf"
+            [ -f "$FONT_DIR/NotoSansKhmer-Bold.ttf" ] || cp "$FALLBACK_KH" "$FONT_DIR/NotoSansKhmer-Bold.ttf"
+            [ -f "$FONT_DIR/NotoSerifKhmer-Regular.ttf" ] || cp "$FALLBACK_KH" "$FONT_DIR/NotoSerifKhmer-Regular.ttf"
+          fi
+
+          echo "=== DANH SACH FONT KHMER DA NAP ==="
+          ls -lh "$FONT_DIR" || true
+          if [ -f "$ASSETS_DIR/qr_ung_ho.jpg" ]; then
+            echo "Da tim thay anh QR ung ho: $ASSETS_DIR/qr_ung_ho.jpg"
+          else
+            echo "Luu y: Chua co tep $ASSETS_DIR/qr_ung_ho.jpg trong kho."
+          fi
+
+      - name: Bien dich, can chinh va ky file APK
+        id: build_apk
+        env:
+          JAVA_TOOL_OPTIONS: -Djava.awt.headless=true
+          ORG_GRADLE_OPTS: -Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8 -Dorg.gradle.daemon=false -Djava.awt.headless=true
+          BUILD_MODE: ${{ steps.signing.outputs.mode }}
+          RELEASE_KEY_ALIAS: ${{ secrets.RELEASE_KEY_ALIAS }}
+          RELEASE_STORE_PASSWORD: ${{ secrets.RELEASE_STORE_PASSWORD }}
+          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
           cd "$PROJECT_DIR"
 
-          GRADLE_CI_FLAGS="--no-daemon --no-configuration-cache --no-build-cache --max-workers=1 -Dorg.gradle.parallel=false -Pksp.incremental=false --stacktrace --console=plain"
-          GRADLE_CI_JVM="-Xmx3g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8 -Djava.awt.headless=true"
+          GRADLE_CI_FLAGS="--no-daemon --no-configuration-cache --max-workers=2 -Pksp.incremental=false --stacktrace --console=plain"
+          GRADLE_CI_JVM="-Xmx4g -XX:MaxMetaspaceSize=1g -Dfile.encoding=UTF-8 -Djava.awt.headless=true"
 
-          if [ -f "./gradlew" ]; then
+          if [ "$BUILD_MODE" = "release" ]; then
+            GRADLE_TASK="assembleRelease"
+          else
+            GRADLE_TASK="assembleDebug"
+          fi
+
+          if [ -f "./gradlew" ] && [ -f "./gradle/wrapper/gradle-wrapper.jar" ]; then
             sed -i 's/\r$//' gradlew
             chmod +x gradlew
-            ./gradlew assembleDebug $GRADLE_CI_FLAGS -Dorg.gradle.jvmargs="$GRADLE_CI_JVM"
+            ./gradlew "$GRADLE_TASK" $GRADLE_CI_FLAGS -Dorg.gradle.jvmargs="$GRADLE_CI_JVM" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
           else
-            gradle assembleDebug $GRADLE_CI_FLAGS -Dorg.gradle.jvmargs="$GRADLE_CI_JVM"
+            gradle "$GRADLE_TASK" $GRADLE_CI_FLAGS -Dorg.gradle.jvmargs="$GRADLE_CI_JVM" 2>&1 | tee "$GITHUB_WORKSPACE/build.log"
           fi
 
-          APK_SRC=$(find . -path "*/build/outputs/apk/debug/*.apk" -type f | sort | head -n 1)
-          if [ -z "$APK_SRC" ]; then
-            echo "LOI: Khong tim thay file APK sau khi build."
-            exit 1
-          fi
-          mkdir -p release_output
-          cp "$APK_SRC" "release_output/Edu-Office-v${APP_VERSION_NAME}.apk"
+          mkdir -p "$GITHUB_WORKSPACE/release_output"
 
-      - name: Dong goi file APK (Artifact du phong)
+          if [ "$BUILD_MODE" = "release" ]; then
+            APK_SRC=$(find . -path "*/build/outputs/apk/release/*.apk" -type f | sort | head -n 1 || true)
+            if [ -z "$APK_SRC" ]; then
+              echo "LOI: Khong tim thay file APK trong outputs/apk/release."
+              exit 1
+            fi
+
+            SDK_DIR="${ANDROID_HOME:-${ANDROID_SDK_ROOT:-/usr/local/lib/android/sdk}}"
+            BUILD_TOOLS=$(ls -d "$SDK_DIR/build-tools"/* 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -z "$BUILD_TOOLS" ] || [ ! -x "$BUILD_TOOLS/zipalign" ] || [ ! -x "$BUILD_TOOLS/apksigner" ]; then
+              echo "LOI: Khong tim thay zipalign/apksigner trong Android SDK."
+              exit 1
+            fi
+
+            ALIAS="${RELEASE_KEY_ALIAS:-eduoffice_release}"
+            KEY_PASS="${RELEASE_KEY_PASSWORD:-$RELEASE_STORE_PASSWORD}"
+            export EFFECTIVE_KEY_PASS="$KEY_PASS"
+
+            OUT_APK="$GITHUB_WORKSPACE/release_output/Edu-Office-${RELEASE_TAG}-release.apk"
+
+            "$BUILD_TOOLS/zipalign" -f -p 4 "$APK_SRC" "$RUNNER_TEMP/aligned.apk"
+            "$BUILD_TOOLS/apksigner" sign \
+              --ks "$RUNNER_TEMP/release.keystore" \
+              --ks-key-alias "$ALIAS" \
+              --ks-pass env:RELEASE_STORE_PASSWORD \
+              --key-pass env:EFFECTIVE_KEY_PASS \
+              --out "$OUT_APK" \
+              "$RUNNER_TEMP/aligned.apk"
+
+            echo "=== XAC THUC CHU KY APK RELEASE ==="
+            "$BUILD_TOOLS/apksigner" verify --print-certs "$OUT_APK"
+          else
+            APK_SRC=$(find . -path "*/build/outputs/apk/debug/*.apk" -type f | sort | head -n 1 || true)
+            if [ -z "$APK_SRC" ]; then
+              echo "LOI: Khong tim thay file APK trong outputs/apk/debug."
+              exit 1
+            fi
+            OUT_APK="$GITHUB_WORKSPACE/release_output/Edu-Office-${RELEASE_TAG}-debug.apk"
+            cp "$APK_SRC" "$OUT_APK"
+          fi
+
+          echo "=== TEP APK THANH PHAM ==="
+          ls -lh "$OUT_APK"
+
+      - name: Hien thi tom tat loi neu bien dich that bai
+        if: failure()
+        run: |
+          if [ -f "$GITHUB_WORKSPACE/build.log" ]; then
+            echo "=== CAC DONG LOI CHINH TRONG GRADLE / KOTLIN ==="
+            grep -nE "^[[:space:]]*e:|FAILURE:|What went wrong:|Execution failed for task|Unresolved reference|Type mismatch|OutOfMemoryError|KeytoolException|Duplicate class|AAPT" "$GITHUB_WORKSPACE/build.log" | tail -n 80 || true
+          fi
+
+      - name: Dong goi file APK du phong (Artifact)
         uses: actions/upload-artifact@v4
         with:
-          name: Edu-Office-v${{ steps.version.outputs.version_name }}
-          path: "**/release_output/*.apk"
+          name: Edu-Office-${{ steps.meta.outputs.release_tag }}-${{ steps.signing.outputs.mode }}
+          path: release_output/*.apk
           if-no-files-found: error
 
       - name: Phat hanh len GitHub Releases
         uses: softprops/action-gh-release@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         with:
-          tag_name: v${{ steps.version.outputs.version_name }}
-          name: Edu Office v${{ steps.version.outputs.version_name }}
+          tag_name: ${{ steps.meta.outputs.release_tag }}
+          name: Edu Office ${{ steps.meta.outputs.release_tag }}
           make_latest: true
           generate_release_notes: true
           body: |
-            Phien ban: v${{ steps.version.outputs.version_name }}
-            versionCode: ${{ steps.version.outputs.version_code }}
+            Che do dong goi: ${{ steps.signing.outputs.mode }}
+            Phien ban: ${{ steps.meta.outputs.release_tag }} (versionCode=${{ steps.meta.outputs.version_code }})
 
-            Tai truc tiep tep `.apk` ben duoi hoac cap nhat ngay trong ung dung Edu Office (Cai dat -> Kiem tra cap nhat).
+            Tai truc tiep tep `.apk` ben duoi hoac bam "Kiem tra cap nhat" ngay trong ung dung Edu Office.
           files: |
-            **/release_output/*.apk
+            release_output/*.apk
