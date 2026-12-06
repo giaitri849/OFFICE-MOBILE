@@ -2,15 +2,8 @@ package com.example.data.util
 
 import android.content.Context
 import android.content.Intent
-import android.net.ConnectivityManager
-import android.net.NetworkCapabilities
-import android.os.Bundle
-import android.os.Handler
-import android.os.Looper
 import android.provider.Settings
 import android.speech.tts.TextToSpeech
-import android.speech.tts.UtteranceProgressListener
-import android.speech.tts.Voice
 import android.widget.Toast
 import androidx.annotation.Keep
 import androidx.compose.runtime.Composable
@@ -45,13 +38,16 @@ data class TtsVoiceOption(
   val isOffline: Boolean,
 )
 
+/**
+ * Shared Compose-observable TTS manager used by both Word and PDF viewers.
+ * Delegates internally to [HybridTtsEngine] for online Microsoft Neural AI voices
+ * (Hoài My default) with seamless offline Android TTS fallback.
+ */
 @Keep
 class MultiLanguageTtsManager(
   private val context: Context,
 ) {
-  private val mainHandler = Handler(Looper.getMainLooper())
-  private var tts: TextToSpeech? = null
-  private var isEngineReady = false
+  private val prefsStore = TtsPreferencesStore(context)
 
   var isSpeaking by mutableStateOf(false)
     private set
@@ -59,13 +55,28 @@ class MultiLanguageTtsManager(
   var isPaused by mutableStateOf(false)
     private set
 
-  var speechRate by mutableFloatStateOf(1.0f)
+  var speechRate by mutableFloatStateOf(prefsStore.getSpeechRate())
     private set
 
-  var languageMode by mutableStateOf(TtsLanguageMode.AUTO)
+  var languageMode by mutableStateOf(prefsStore.getLanguageMode())
     private set
 
-  var activeLocaleLabel by mutableStateOf("Tự động")
+  var voiceSourceMode by mutableStateOf(prefsStore.getVoiceSourceMode())
+    private set
+
+  var activeLocaleLabel by mutableStateOf("Việt")
+    private set
+
+  var isUsingOnlineAi by mutableStateOf(voiceSourceMode == TtsVoiceSourceMode.AUTO)
+    private set
+
+  var activeEngineBadgeText by mutableStateOf(
+    if (voiceSourceMode == TtsVoiceSourceMode.AUTO) {
+      "AI • ${NeuralVoiceCatalog.VI_HOAI_MY.shortName}"
+    } else {
+      HybridTtsEngine.OFFLINE_BADGE_TEXT
+    }
+  )
     private set
 
   var currentChunkIndex by mutableIntStateOf(0)
@@ -80,182 +91,113 @@ class MultiLanguageTtsManager(
   var selectedVoiceId by mutableStateOf<String?>(null)
     private set
 
+  var selectedAiVoiceByLang by mutableStateOf<Map<String, String>>(prefsStore.getAllSelectedAiVoiceMap())
+    private set
+
+  var azureSpeechKey by mutableStateOf(prefsStore.getAzureSpeechKey())
+    private set
+
+  var azureSpeechRegion by mutableStateOf(prefsStore.getAzureSpeechRegion())
+    private set
+
+  var previewingVoiceId by mutableStateOf<String?>(null)
+    private set
+
   var missingLanguageAlert by mutableStateOf<TtsLanguageMode?>(null)
     private set
 
-  private var chunks: List<String> = emptyList()
   private var onAllChunksFinishedCallback: (() -> Unit)? = null
-  private var pendingSpeakAfterInit: Boolean = false
-  private val preferredVoiceByLang = mutableMapOf<String, String>()
 
-  init {
-    initEngine(preferGoogleEngine = isGoogleTtsInstalled(context))
-  }
-
-  private fun initEngine(preferGoogleEngine: Boolean) {
-    val listener = TextToSpeech.OnInitListener { status ->
-      mainHandler.post {
-        if (status == TextToSpeech.SUCCESS) {
-          isEngineReady = true
-          configureUtteranceListener()
-          refreshAvailableVoicesForCurrentMode()
-          if (pendingSpeakAfterInit && chunks.isNotEmpty()) {
-            pendingSpeakAfterInit = false
-            speakChunkAt(currentChunkIndex)
-          }
-        } else if (preferGoogleEngine) {
-          // Fallback to default system TTS engine if Google engine init failed
-          runCatching { tts?.shutdown() }
-          tts = null
-          initEngine(preferGoogleEngine = false)
-        }
-      }
-    }
-
-    tts = try {
-      if (preferGoogleEngine) {
-        TextToSpeech(context.applicationContext, listener, GOOGLE_TTS_PACKAGE)
-      } else {
-        TextToSpeech(context.applicationContext, listener)
-      }
-    } catch (_: Throwable) {
-      TextToSpeech(context.applicationContext, listener)
-    }
-  }
-
-  private fun configureUtteranceListener() {
-    tts?.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
-      override fun onStart(utteranceId: String?) {
-        mainHandler.post {
-          isSpeaking = true
-          isPaused = false
-        }
+  private val engine = HybridTtsEngine(
+    context = context,
+    prefs = prefsStore,
+    listener = object : HybridTtsStateListener {
+      override fun onPlaybackStateChanged(isSpeaking: Boolean, isPaused: Boolean) {
+        this@MultiLanguageTtsManager.isSpeaking = isSpeaking
+        this@MultiLanguageTtsManager.isPaused = isPaused
       }
 
-      override fun onDone(utteranceId: String?) {
-        mainHandler.post {
-          if (!isSpeaking || isPaused) return@post
-          val nextIdx = currentChunkIndex + 1
-          if (nextIdx < chunks.size) {
-            currentChunkIndex = nextIdx
-            speakChunkAt(nextIdx)
-          } else {
-            isSpeaking = false
-            isPaused = false
-            val finishedCb = onAllChunksFinishedCallback
-            if (finishedCb != null) {
-              finishedCb.invoke()
-            }
-          }
-        }
+      override fun onChunkProgressChanged(currentIndex: Int, totalChunks: Int) {
+        this@MultiLanguageTtsManager.currentChunkIndex = currentIndex
+        this@MultiLanguageTtsManager.totalChunks = totalChunks
       }
 
-      @Deprecated("Deprecated in Java")
-      override fun onError(utteranceId: String?) {
-        mainHandler.post {
-          isSpeaking = false
-        }
+      override fun onActiveEngineChanged(isOnlineAi: Boolean, badgeText: String, localeLabel: String) {
+        this@MultiLanguageTtsManager.isUsingOnlineAi = isOnlineAi
+        this@MultiLanguageTtsManager.activeEngineBadgeText = badgeText
+        this@MultiLanguageTtsManager.activeLocaleLabel = localeLabel
       }
 
-      override fun onError(utteranceId: String?, errorCode: Int) {
-        mainHandler.post {
-          isSpeaking = false
-        }
+      override fun onAvailableOfflineVoicesChanged(voices: List<TtsVoiceOption>, selectedVoiceId: String?) {
+        this@MultiLanguageTtsManager.availableVoices = voices
+        this@MultiLanguageTtsManager.selectedVoiceId = selectedVoiceId
       }
-    })
-  }
+
+      override fun onMissingLanguageAlert(mode: TtsLanguageMode?) {
+        this@MultiLanguageTtsManager.missingLanguageAlert = mode
+      }
+
+      override fun onPreviewStateChanged(previewingVoiceId: String?) {
+        this@MultiLanguageTtsManager.previewingVoiceId = previewingVoiceId
+      }
+
+      override fun onAllChunksFinished() {
+        onAllChunksFinishedCallback?.invoke()
+      }
+    },
+  )
 
   fun playText(
     rawText: String,
     startImmediately: Boolean = true,
     onFinishedAllChunks: (() -> Unit)? = null,
   ) {
-    val prepared = splitTextIntoChunks(rawText, MAX_UTTERANCE_CHARS)
+    val prepared = splitTextIntoChunks(rawText, HYBRID_TARGET_CHUNK_CHARS)
     onAllChunksFinishedCallback = onFinishedAllChunks
-    chunks = prepared
-    totalChunks = prepared.size
-    currentChunkIndex = 0
-
-    if (prepared.isEmpty()) {
-      isSpeaking = false
-      isPaused = false
-      return
-    }
-
-    if (!startImmediately) {
-      isSpeaking = false
-      isPaused = true
-      return
-    }
-
-    if (!isEngineReady) {
-      pendingSpeakAfterInit = true
-      return
-    }
-
-    speakChunkAt(0)
+    engine.playChunks(prepared, startImmediately = startImmediately)
   }
 
-  fun togglePlayPause(fallbackTextProvider: (() -> String)? = null, onFinishedAllChunks: (() -> Unit)? = null) {
+  fun togglePlayPause(
+    fallbackTextProvider: (() -> String)? = null,
+    onFinishedAllChunks: (() -> Unit)? = null,
+  ) {
     if (isSpeaking) {
       pause()
       return
     }
-    if (isPaused && chunks.isNotEmpty()) {
+    if (isPaused && engine.hasChunks()) {
       resume()
       return
     }
     val text = fallbackTextProvider?.invoke().orEmpty().trim()
     if (text.isNotEmpty()) {
       playText(text, startImmediately = true, onFinishedAllChunks = onFinishedAllChunks)
-    } else if (chunks.isNotEmpty()) {
-      speakChunkAt(currentChunkIndex.coerceIn(0, chunks.lastIndex))
+    } else if (engine.hasChunks()) {
+      resume()
     } else {
       Toast.makeText(context, "Không có nội dung văn bản để đọc thành tiếng", Toast.LENGTH_SHORT).show()
     }
   }
 
   fun pause() {
-    runCatching { tts?.stop() }
-    isSpeaking = false
-    isPaused = chunks.isNotEmpty()
+    engine.pause()
   }
 
   fun resume() {
-    if (chunks.isEmpty()) return
-    isPaused = false
-    speakChunkAt(currentChunkIndex.coerceIn(0, chunks.lastIndex))
+    engine.resume()
   }
 
   fun stop() {
-    pendingSpeakAfterInit = false
     onAllChunksFinishedCallback = null
-    runCatching { tts?.stop() }
-    isSpeaking = false
-    isPaused = false
-    currentChunkIndex = 0
+    engine.stop()
   }
 
   fun previousChunk(onBoundaryReached: (() -> Boolean)? = null) {
-    if (currentChunkIndex > 0) {
-      currentChunkIndex -= 1
-      speakChunkAt(currentChunkIndex)
-    } else if (onBoundaryReached?.invoke() != true && chunks.isNotEmpty()) {
-      currentChunkIndex = 0
-      speakChunkAt(0)
-    }
+    engine.previousChunk(onBoundaryReached)
   }
 
   fun nextChunk(onBoundaryReached: (() -> Boolean)? = null) {
-    if (currentChunkIndex + 1 < chunks.size) {
-      currentChunkIndex += 1
-      speakChunkAt(currentChunkIndex)
-    } else {
-      val handledByNextPage = onBoundaryReached?.invoke() == true
-      if (!handledByNextPage) {
-        stop()
-      }
-    }
+    engine.nextChunk(onBoundaryReached)
   }
 
   fun cycleSpeed() {
@@ -270,27 +212,54 @@ class MultiLanguageTtsManager(
 
   fun setSpeed(rate: Float) {
     speechRate = rate.coerceIn(0.5f, 2.0f)
-    runCatching { tts?.setSpeechRate(speechRate) }
-    if (isSpeaking && chunks.isNotEmpty()) {
-      speakChunkAt(currentChunkIndex)
-    }
+    engine.setSpeed(speechRate)
+  }
+
+  fun updateVoiceSourceMode(mode: TtsVoiceSourceMode) {
+    voiceSourceMode = mode
+    engine.updateVoiceSourceMode(mode)
   }
 
   fun updateLanguageMode(mode: TtsLanguageMode) {
     languageMode = mode
-    refreshAvailableVoicesForCurrentMode()
-    if (isSpeaking && chunks.isNotEmpty()) {
-      speakChunkAt(currentChunkIndex)
-    }
+    engine.updateLanguageMode(mode)
+  }
+
+  fun selectAiVoice(preset: NeuralVoicePreset) {
+    engine.selectAiVoice(preset)
+    selectedAiVoiceByLang = prefsStore.getAllSelectedAiVoiceMap()
+  }
+
+  fun selectedAiVoiceFor(langKey: String): NeuralVoicePreset {
+    val norm = NeuralVoiceCatalog.normalizeLangKey(langKey)
+    val id = selectedAiVoiceByLang[norm]
+    return NeuralVoiceCatalog.byId(id) ?: NeuralVoiceCatalog.defaultForLang(norm)
   }
 
   fun selectVoice(voiceId: String) {
     selectedVoiceId = voiceId
-    val langKey = currentTargetLocaleForVoiceList().language.lowercase(Locale.ROOT)
-    preferredVoiceByLang[langKey] = voiceId
-    if (isSpeaking && chunks.isNotEmpty()) {
-      speakChunkAt(currentChunkIndex)
-    }
+    engine.selectOfflineVoice(voiceId)
+  }
+
+  fun previewAiVoice(preset: NeuralVoicePreset) {
+    engine.previewAiVoice(preset)
+  }
+
+  fun previewOfflineVoice(voiceId: String) {
+    engine.previewOfflineVoice(voiceId)
+  }
+
+  fun saveAzureConfig(key: String, region: String) {
+    val cleanKey = key.trim()
+    val cleanRegion = region.trim().lowercase(Locale.ROOT)
+    azureSpeechKey = cleanKey
+    azureSpeechRegion = cleanRegion
+    engine.saveAzureConfig(cleanKey, cleanRegion)
+  }
+
+  fun refreshAvailableVoicesForCurrentMode() {
+    engine.refreshAvailableOfflineVoices()
+    selectedAiVoiceByLang = prefsStore.getAllSelectedAiVoiceMap()
   }
 
   fun dismissMissingLanguageAlert() {
@@ -327,157 +296,26 @@ class MultiLanguageTtsManager(
     }
   }
 
-  private fun currentTargetLocaleForVoiceList(): Locale {
-    val modeLocale = languageMode.fixedLocale
-    if (modeLocale != null) return modeLocale
-    val currentChunk = chunks.getOrNull(currentChunkIndex).orEmpty()
-    return if (currentChunk.isNotBlank()) detectChunkLocale(currentChunk) else Locale("vi", "VN")
-  }
-
-  fun refreshAvailableVoicesForCurrentMode() {
-    val engine = tts ?: return
-    val targetLocale = currentTargetLocaleForVoiceList()
-    val ranked = getRankedVoicesForLocale(engine, targetLocale, isDeviceOnline(context))
-    availableVoices = ranked.map { voice ->
-      val qualityLabel = when {
-        voice.quality >= Voice.QUALITY_VERY_HIGH -> "Chất lượng rất cao"
-        voice.quality >= Voice.QUALITY_HIGH -> "Chất lượng cao"
-        else -> "Chuẩn"
-      }
-      val netLabel = if (voice.isNetworkConnectionRequired) "Online" else "Ngoại tuyến"
-      TtsVoiceOption(
-        id = voice.name,
-        displayName = "${voice.locale.displayLanguage} • $qualityLabel ($netLabel)",
-        localeTag = voice.locale.toLanguageTag(),
-        quality = voice.quality,
-        isOffline = !voice.isNetworkConnectionRequired,
-      )
-    }
-    val langKey = targetLocale.language.lowercase(Locale.ROOT)
-    selectedVoiceId = preferredVoiceByLang[langKey] ?: availableVoices.firstOrNull()?.id
-  }
-
-  private fun speakChunkAt(index: Int) {
-    val engine = tts ?: return
-    if (!isEngineReady || index !in chunks.indices) return
-
-    val chunkText = chunks[index].trim()
-    if (chunkText.isEmpty()) return
-
-    val targetLocale = languageMode.fixedLocale ?: detectChunkLocale(chunkText)
-    activeLocaleLabel = when (targetLocale.language.lowercase(Locale.ROOT)) {
-      "km", "khm" -> "Khmer"
-      "en", "eng" -> "Anh"
-      else -> "Việt"
-    }
-
-    if (!applyBestVoiceOrLanguage(engine, targetLocale)) {
-      isSpeaking = false
-      isPaused = true
-      missingLanguageAlert = modeFromLocale(targetLocale)
-      return
-    }
-
-    refreshAvailableVoicesForCurrentMode()
-    runCatching {
-      engine.setSpeechRate(speechRate)
-      engine.setPitch(1.0f)
-      val params = Bundle().apply {
-        putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, 1.0f)
-      }
-      isSpeaking = true
-      isPaused = false
-      engine.speak(
-        chunkText,
-        TextToSpeech.QUEUE_FLUSH,
-        params,
-        "edu_tts_${System.currentTimeMillis()}_$index",
-      )
-    }.onFailure {
-      isSpeaking = false
-    }
-  }
-
-  private fun applyBestVoiceOrLanguage(engine: TextToSpeech, targetLocale: Locale): Boolean {
-    val availability = runCatching { engine.isLanguageAvailable(targetLocale) }
-      .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
-
-    val rankedVoices = getRankedVoicesForLocale(engine, targetLocale, isDeviceOnline(context))
-    if (availability == TextToSpeech.LANG_MISSING_DATA ||
-      (availability == TextToSpeech.LANG_NOT_SUPPORTED && rankedVoices.isEmpty())
-    ) {
-      // Try alternate locale variants (e.g. en_GB if en_US missing, or Locale("km") without country)
-      val fallbackLocale = when (targetLocale.language.lowercase(Locale.ROOT)) {
-        "km", "khm" -> Locale("km")
-        "en", "eng" -> Locale.UK
-        "vi", "vie" -> Locale("vi")
-        else -> targetLocale
-      }
-      val fallbackAvail = runCatching { engine.isLanguageAvailable(fallbackLocale) }
-        .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
-      if ((fallbackAvail == TextToSpeech.LANG_MISSING_DATA || fallbackAvail == TextToSpeech.LANG_NOT_SUPPORTED) &&
-        rankedVoices.isEmpty()
-      ) {
-        return false
-      }
-    }
-
-    val langKey = targetLocale.language.lowercase(Locale.ROOT)
-    val userPreferredVoiceId = preferredVoiceByLang[langKey]
-    val chosenVoice = rankedVoices.firstOrNull { it.name == userPreferredVoiceId }
-      ?: rankedVoices.firstOrNull()
-
-    if (chosenVoice != null) {
-      val voiceApplied = runCatching {
-        engine.voice = chosenVoice
-        selectedVoiceId = chosenVoice.name
-        true
-      }.getOrDefault(false)
-      if (voiceApplied) return true
-    }
-
-    val setLangRes = runCatching { engine.setLanguage(targetLocale) }
-      .getOrDefault(TextToSpeech.LANG_NOT_SUPPORTED)
-    return setLangRes != TextToSpeech.LANG_MISSING_DATA &&
-      setLangRes != TextToSpeech.LANG_NOT_SUPPORTED
-  }
-
   fun shutdown() {
-    pendingSpeakAfterInit = false
     onAllChunksFinishedCallback = null
-    runCatching {
-      tts?.stop()
-      tts?.shutdown()
-    }
-    tts = null
+    engine.shutdown()
     isSpeaking = false
     isPaused = false
+    previewingVoiceId = null
   }
 
   companion object {
-    const val GOOGLE_TTS_PACKAGE = "com.google.android.tts"
+    const val GOOGLE_TTS_PACKAGE = HybridTtsEngine.GOOGLE_TTS_PACKAGE
     const val MAX_UTTERANCE_CHARS = 850
+    const val HYBRID_TARGET_CHUNK_CHARS = 240
 
     private val VIETNAMESE_DIACRITIC_CHARS =
       "ăâđêôơưĂÂĐÊÔƠƯáàảãạắằẳẵặấầẩẫậéèẻẽẹếềểễệíìỉĩịóòỏõọốồổỗộớờởỡợúùủũụứừửữựýỳỷỹỵ" +
         "ÁÀẢÃẠẮẰẲẴẶẤẦẨẪẬÉÈẺẼẸẾỀỂỄỆÍÌỈĨỊÓÒỎÕỌỐỒỔỖỘỚỜỞỠỢÚÙỦŨỤỨỪỬỮỰÝỲỶỸỴ"
 
-    fun isGoogleTtsInstalled(context: Context): Boolean {
-      return runCatching {
-        context.packageManager.getPackageInfo(GOOGLE_TTS_PACKAGE, 0)
-        true
-      }.getOrDefault(false)
-    }
+    fun isGoogleTtsInstalled(context: Context): Boolean = HybridTtsEngine.isGoogleTtsInstalled(context)
 
-    fun isDeviceOnline(context: Context): Boolean {
-      return runCatching {
-        val cm = context.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-          ?: return false
-        val net = cm.activeNetwork ?: return false
-        val caps = cm.getNetworkCapabilities(net) ?: return false
-        caps.hasCapability(NetworkCapabilities.NET_CAPABILITY_INTERNET)
-      }.getOrDefault(false)
-    }
+    fun isDeviceOnline(context: Context): Boolean = HybridTtsEngine.isDeviceOnlineValidated(context)
 
     fun modeFromLocale(locale: Locale): TtsLanguageMode {
       return when (locale.language.lowercase(Locale.ROOT)) {
@@ -509,24 +347,22 @@ class MultiLanguageTtsManager(
         }
       }
 
-      if (khmerCount > 0) {
-        return Locale("km", "KH")
-      }
-      if (viDiacriticCount > 0) {
-        return Locale("vi", "VN")
-      }
-      if (latinLetterCount > 0) {
-        return Locale.US
-      }
+      if (khmerCount > 0) return Locale("km", "KH")
+      if (viDiacriticCount > 0) return Locale("vi", "VN")
+      if (latinLetterCount > 0) return Locale.US
       return Locale("vi", "VN")
     }
 
     /**
-     * Splits arbitrary long text into clean sentence/paragraph chunks strictly under [maxChunkChars]
-     * (< 1,000 characters) while respecting Latin (`.`, `!`, `?`, `;`, `\n`) and Khmer (`។`, `៕`) boundaries.
+     * Splits arbitrary long text into responsive sentence chunks (~120–280 chars by default)
+     * so online AI voices start speaking in < 1 second while honoring Latin (`.`, `!`, `?`, `;`, `\n`)
+     * and Khmer (`។`, `៕`) sentence boundaries and language switches.
      */
-    fun splitTextIntoChunks(rawText: String, maxChunkChars: Int = MAX_UTTERANCE_CHARS): List<String> {
-      val safeLimit = maxChunkChars.coerceIn(200, 950)
+    fun splitTextIntoChunks(
+      rawText: String,
+      maxChunkChars: Int = HYBRID_TARGET_CHUNK_CHARS,
+    ): List<String> {
+      val safeLimit = maxChunkChars.coerceIn(120, 950)
       val normalized = rawText
         .replace("\r\n", "\n")
         .replace('\r', '\n')
@@ -540,8 +376,6 @@ class MultiLanguageTtsManager(
         val cleanPara = para.trim()
         if (cleanPara.isEmpty()) continue
 
-        // If paragraph contains mixed Khmer and non-Khmer scripts, split sentences individually so
-        // AUTO mode can switch voices accurately per sentence.
         val sentences = splitIntoSentences(cleanPara)
         var currentBuilder = StringBuilder()
         var currentScriptLocale: String? = null
@@ -620,44 +454,17 @@ class MultiLanguageTtsManager(
           if (piece.isNotEmpty()) out.add(piece)
           break
         }
-        var splitAt = sentence.lastIndexOf(' ', endCandidate)
+        var splitAt = sentence.lastIndexOf(',', endCandidate).takeIf { it > start + maxLen / 2 }
+          ?: sentence.lastIndexOf(' ', endCandidate)
         if (splitAt <= start + maxLen / 3) {
           splitAt = endCandidate
+        } else if (sentence[splitAt] == ',') {
+          splitAt += 1
         }
         val piece = sentence.substring(start, splitAt).trim()
         if (piece.isNotEmpty()) out.add(piece)
         start = splitAt
       }
-    }
-
-    private fun getRankedVoicesForLocale(
-      engine: TextToSpeech,
-      targetLocale: Locale,
-      isOnline: Boolean,
-    ): List<Voice> {
-      val allVoices = runCatching { engine.voices }.getOrNull() ?: return emptyList()
-      val targetLang = targetLocale.language.lowercase(Locale.ROOT)
-      val validLangCodes = when (targetLang) {
-        "km", "khm" -> setOf("km", "khm")
-        "en", "eng" -> setOf("en", "eng")
-        else -> setOf("vi", "vie")
-      }
-
-      return allVoices
-        .filter { voice ->
-          val vLang = runCatching { voice.locale?.language?.lowercase(Locale.ROOT).orEmpty() }.getOrDefault("")
-          vLang in validLangCodes &&
-            voice.features?.contains(TextToSpeech.Engine.KEY_FEATURE_NOT_INSTALLED) != true
-        }
-        .sortedWith(
-          compareByDescending<Voice> { voice ->
-            // When offline, strictly prefer offline voices
-            if (!isOnline) !voice.isNetworkConnectionRequired else true
-          }
-            .thenByDescending { it.quality }
-            .thenByDescending { !it.isNetworkConnectionRequired }
-            .thenBy { it.latency }
-        )
     }
   }
 }

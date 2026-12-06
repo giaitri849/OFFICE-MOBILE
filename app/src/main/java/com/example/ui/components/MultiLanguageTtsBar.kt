@@ -4,38 +4,31 @@ import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
-import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.lazy.LazyColumn
-import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
+import androidx.compose.material.icons.rounded.AutoAwesome
 import androidx.compose.material.icons.rounded.Close
-import androidx.compose.material.icons.rounded.GraphicEq
+import androidx.compose.material.icons.rounded.CloudOff
 import androidx.compose.material.icons.rounded.Language
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.RecordVoiceOver
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.FilterChip
-import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
-import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
@@ -63,7 +56,7 @@ fun MultiLanguageTtsBar(
   onStopAndClose: () -> Unit,
   modifier: Modifier = Modifier,
 ) {
-  var showLanguageDialog by remember { mutableStateOf(false) }
+  var showVoiceSettingsDialog by remember { mutableStateOf(false) }
 
   Surface(
     color = MaterialTheme.colorScheme.surfaceContainerHigh,
@@ -81,12 +74,65 @@ fun MultiLanguageTtsBar(
       verticalAlignment = Alignment.CenterVertically,
       horizontalArrangement = Arrangement.spacedBy(4.dp),
     ) {
-      // Language & Voice Selector Chip
+      // Compact Engine Status Badge ("AI • Hoài My" vs "Ngoại tuyến • Giọng máy")
+      val isAiActive = ttsManager.isUsingOnlineAi
+      Surface(
+        shape = RoundedCornerShape(8.dp),
+        color = if (isAiActive) {
+          MaterialTheme.colorScheme.primaryContainer
+        } else {
+          MaterialTheme.colorScheme.surfaceVariant
+        },
+        border = BorderStroke(
+          width = 0.75.dp,
+          color = if (isAiActive) {
+            MaterialTheme.colorScheme.primary.copy(alpha = 0.55f)
+          } else {
+            MaterialTheme.colorScheme.outlineVariant
+          },
+        ),
+        modifier = Modifier
+          .clickable {
+            ttsManager.refreshAvailableVoicesForCurrentMode()
+            showVoiceSettingsDialog = true
+          }
+          .testTag("tts_engine_status_badge"),
+      ) {
+        Row(
+          modifier = Modifier.padding(horizontal = 8.dp, vertical = 6.dp),
+          verticalAlignment = Alignment.CenterVertically,
+        ) {
+          Icon(
+            imageVector = if (isAiActive) Icons.Rounded.AutoAwesome else Icons.Rounded.CloudOff,
+            contentDescription = if (isAiActive) "Đang dùng giọng AI trực tuyến" else "Đang dùng giọng máy ngoại tuyến",
+            tint = if (isAiActive) {
+              MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+              MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            modifier = Modifier.size(14.dp),
+          )
+          Spacer(modifier = Modifier.width(4.dp))
+          Text(
+            text = ttsManager.activeEngineBadgeText,
+            style = MaterialTheme.typography.labelSmall,
+            fontWeight = FontWeight.SemiBold,
+            color = if (isAiActive) {
+              MaterialTheme.colorScheme.onPrimaryContainer
+            } else {
+              MaterialTheme.colorScheme.onSurfaceVariant
+            },
+            maxLines = 1,
+          )
+        }
+      }
+
+      // Language & Voice Settings Chip
       FilterChip(
         selected = true,
         onClick = {
           ttsManager.refreshAvailableVoicesForCurrentMode()
-          showLanguageDialog = true
+          showVoiceSettingsDialog = true
         },
         label = {
           val modeText = if (ttsManager.languageMode == TtsLanguageMode.AUTO) {
@@ -103,7 +149,7 @@ fun MultiLanguageTtsBar(
         leadingIcon = {
           Icon(
             imageVector = Icons.Rounded.Language,
-            contentDescription = "Chọn ngôn ngữ giọng đọc",
+            contentDescription = "Cài đặt ngôn ngữ và giọng đọc",
             modifier = Modifier.size(16.dp),
           )
         },
@@ -216,116 +262,15 @@ fun MultiLanguageTtsBar(
     }
   }
 
-  // Language & Native Voice Picker Dialog
-  if (showLanguageDialog) {
-    AlertDialog(
-      onDismissRequest = { showLanguageDialog = false },
-      icon = {
-        Icon(
-          imageVector = Icons.Rounded.RecordVoiceOver,
-          contentDescription = null,
-          tint = MaterialTheme.colorScheme.primary,
-        )
-      },
-      title = {
-        Text(
-          text = "Chọn ngôn ngữ & Giọng đọc bản địa",
-          style = MaterialTheme.typography.titleMedium,
-          fontWeight = FontWeight.Bold,
-        )
-      },
-      text = {
-        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-          Text(
-            text = "Chế độ ngôn ngữ",
-            style = MaterialTheme.typography.labelMedium,
-            color = MaterialTheme.colorScheme.primary,
-            fontWeight = FontWeight.SemiBold,
-          )
-          TtsLanguageMode.entries.forEach { mode ->
-            Row(
-              modifier = Modifier
-                .fillMaxWidth()
-                .clickable {
-                  ttsManager.updateLanguageMode(mode)
-                }
-                .padding(vertical = 4.dp),
-              verticalAlignment = Alignment.CenterVertically,
-            ) {
-              RadioButton(
-                selected = ttsManager.languageMode == mode,
-                onClick = { ttsManager.updateLanguageMode(mode) },
-              )
-              Spacer(modifier = Modifier.width(6.dp))
-              Text(
-                text = mode.labelVi,
-                style = MaterialTheme.typography.bodyMedium,
-              )
-            }
-          }
-
-          if (ttsManager.availableVoices.isNotEmpty()) {
-            Spacer(modifier = Modifier.height(4.dp))
-            HorizontalDivider()
-            Spacer(modifier = Modifier.height(4.dp))
-            Text(
-              text = "Giọng đọc trên thiết bị (${ttsManager.availableVoices.size})",
-              style = MaterialTheme.typography.labelMedium,
-              color = MaterialTheme.colorScheme.primary,
-              fontWeight = FontWeight.SemiBold,
-            )
-            LazyColumn(
-              modifier = Modifier
-                .fillMaxWidth()
-                .heightIn(max = 170.dp),
-            ) {
-              items(ttsManager.availableVoices, key = { it.id }) { voiceOption ->
-                Row(
-                  modifier = Modifier
-                    .fillMaxWidth()
-                    .clickable { ttsManager.selectVoice(voiceOption.id) }
-                    .padding(vertical = 4.dp),
-                  verticalAlignment = Alignment.CenterVertically,
-                ) {
-                  RadioButton(
-                    selected = ttsManager.selectedVoiceId == voiceOption.id,
-                    onClick = { ttsManager.selectVoice(voiceOption.id) },
-                  )
-                  Spacer(modifier = Modifier.width(6.dp))
-                  Column {
-                    Text(
-                      text = voiceOption.displayName,
-                      style = MaterialTheme.typography.bodySmall,
-                      fontWeight = FontWeight.Medium,
-                    )
-                    Text(
-                      text = voiceOption.id,
-                      style = MaterialTheme.typography.labelSmall,
-                      color = MaterialTheme.colorScheme.onSurfaceVariant,
-                      maxLines = 1,
-                      overflow = TextOverflow.Ellipsis,
-                    )
-                  }
-                }
-              }
-            }
-          }
-        }
-      },
-      confirmButton = {
-        Button(onClick = { showLanguageDialog = false }) {
-          Text("Xong")
-        }
-      },
-      dismissButton = {
-        TextButton(onClick = { ttsManager.openInstallTtsDataSettings() }) {
-          Text("Cài gói giọng nói")
-        }
-      },
+  // Upgraded Voice Settings Dialog ("Cài đặt giọng đọc")
+  if (showVoiceSettingsDialog) {
+    TtsVoiceSettingsDialog(
+      ttsManager = ttsManager,
+      onDismiss = { showVoiceSettingsDialog = false },
     )
   }
 
-  // Missing Native Voice Data Alert Dialog (e.g. Khmer km-KH or English voice pack not yet downloaded)
+  // Missing Native Voice Data Alert Dialog (when offline fallback pack is missing on device)
   MultiLanguageTtsMissingVoiceDialog(ttsManager = ttsManager)
 }
 
