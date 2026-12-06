@@ -176,7 +176,7 @@ jobs:
               if secret_id:
                   print(f"Da tu dong bo sung default_web_client_id tu GitHub Secret vao {strings_file}")
               else:
-                  print(f"CANH BAO: Thieu default_web_client_id -> da chen gia tri tam vao {strings_file} de build thanh cong. Hay tao Secret GOOGLE_WEB_CLIENT_ID de dang nhap Google Drive hoat dong.")
+                  print(f"CANH BAO: Thieu default_web_client_id -> da chen gia tri tam vao {strings_file}.")
           EOF
 
       - name: Kiem tra va giai ma khoa ky Release
@@ -197,7 +197,7 @@ jobs:
               -keystore "$RUNNER_TEMP/release.keystore" \
               -alias "$ALIAS" \
               -storepass "$RELEASE_STORE_PASSWORD" > "$RUNNER_TEMP/cert_info.txt" 2>&1; then
-              echo "LOI: Khong mo duoc release.keystore. Kiem tra lai RELEASE_KEY_ALIAS va RELEASE_STORE_PASSWORD trong GitHub Secrets."
+              echo "LOI: Khong mo duoc release.keystore. Kiem tra lai RELEASE_KEY_ALIAS va RELEASE_STORE_PASSWORD."
               cat "$RUNNER_TEMP/cert_info.txt"
               exit 1
             fi
@@ -207,6 +207,46 @@ jobs:
             echo "CANH BAO: Chua cau hinh du Secret Release -> he thong tu dong build che do Debug."
             echo "mode=debug" >> "$GITHUB_OUTPUT"
           fi
+
+      - name: Go rang buoc khoa ky cu trong Gradle khi build Release
+        if: steps.signing.outputs.mode == 'release'
+        run: |
+          python3 << 'EOF'
+          import os, pathlib
+
+          project_dir = pathlib.Path(os.environ.get("PROJECT_DIR", "."))
+          kts_file = project_dir / "app" / "build.gradle.kts"
+          groovy_file = project_dir / "app" / "build.gradle"
+
+          if kts_file.exists():
+              content = kts_file.read_text(encoding="utf-8")
+              patch = (
+                  "\n// CI override: tach ky khoi Gradle de apksigner ky bang release.keystore tu Secrets\n"
+                  "android {\n"
+                  "    buildTypes {\n"
+                  "        getByName(\"release\") {\n"
+                  "            signingConfig = null\n"
+                  "        }\n"
+                  "    }\n"
+                  "}\n"
+              )
+              kts_file.write_text(content + patch, encoding="utf-8")
+              print(f"Da go rang buoc signingConfig cu trong {kts_file}")
+          elif groovy_file.exists():
+              content = groovy_file.read_text(encoding="utf-8")
+              patch = (
+                  "\n// CI override: tach ky khoi Gradle de apksigner ky bang release.keystore tu Secrets\n"
+                  "android {\n"
+                  "    buildTypes {\n"
+                  "        release {\n"
+                  "            signingConfig null\n"
+                  "        }\n"
+                  "    }\n"
+                  "}\n"
+              )
+              groovy_file.write_text(content + patch, encoding="utf-8")
+              print(f"Da go rang buoc signingConfig cu trong {groovy_file}")
+          EOF
 
       - name: Tu dong nap font chu Khmer va kiem tra tai nguyen assets
         run: |
